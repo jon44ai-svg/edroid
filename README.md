@@ -1,0 +1,139 @@
+# eDroid
+
+APK manager for Android that connects to **F-Droid**, **GitHub releases**
+(default user `jon44ai-svg`), and **Termux** to compile apps on-device.
+Pure Java, zero dependencies, no Gradle. Package `com.jon.edroid`,
+minSdk 29, targetSdk 34.
+
+## Tabs
+
+- **Library** — every APK you keep, grouped by package with all versions,
+  canonical names (`pkg_versionName_versionCode.apk`), sha256 + signer
+  recorded, installed vs library vs F-Droid/GitHub latest with update
+  badges. Import via file picker, install, copy to Downloads, delete.
+- **F-Droid** — syncs a repo index (default `https://f-droid.org/repo`,
+  custom repos allowed): `entry.json` freshness check, gzipped
+  `index-v2.json` download verified by sha256 against `entry.json`,
+  streaming parse, compact catalog cached on-device (~5.6 MB for the main
+  repo's 5150 apps). Search, download any version (sha256-verified against
+  the index), or build an app from its `sourceCode` in Termux.
+- **GitHub** — list a user's repos, browse releases, download `.apk`
+  assets into the Library and `.zip` assets into Zips, compile any repo
+  in Termux. **Self-update:** checks `jon44ai-svg/edroid` releases and
+  offers the newer APK.
+- **Build** — compile in Termux over the `RUN_COMMAND` intent, in a
+  foreground session you can watch: clone-or-pull a git repo, unzip a zip
+  from the Zips tab, or run a custom command. Jobs use phone memory caps
+  (1 Gradle worker, 2 GB heap, Kotlin daemon cap), the Termux `aapt2`
+  override, auto-detect `gradlew` vs `build.sh`, tee the full log to
+  `Downloads/ApkManager/logs/`, and collect APKs into
+  `Downloads/ApkManager/apks/` for one-tap import into the Library.
+- **Zips** — import zips (e.g. from Downloads), copy them back to
+  Downloads, inspect contents, unzip & build in Termux, delete.
+- **Logs** — persistent in-app log (timestamped, rotated at ~1 MB) of
+  downloads, syncs, installs and Termux jobs incl. exit codes; copy to
+  Downloads, share, clear, and view Termux build logs.
+
+## Permissions — exactly three
+
+| Permission | Why |
+|---|---|
+| `android.permission.INTERNET` | F-Droid index/APKs, GitHub API/releases |
+| `android.permission.REQUEST_INSTALL_PACKAGES` | install APKs from the library |
+| `com.termux.permission.RUN_COMMAND` | run compile jobs in Termux |
+
+No storage permission: app-private storage, SAF file pickers, MediaStore
+Downloads inserts (permission-free on API 29+), and one optional
+persistable SAF grant for the `Downloads/ApkManager` output folder.
+No `QUERY_ALL_PACKAGES` (installed-version checks use `<queries>` for
+Termux + MAIN/LAUNCHER), no notifications, no foreground service.
+Verify any build with `aapt2 dump permissions edroid.apk`.
+
+## First-run setup
+
+1. Install `edroid.apk` (allow "install unknown apps" for your file
+   manager / browser when Android asks).
+2. Grant the Termux permission: **Settings → Apps → eDroid → Permissions
+   → Additional permissions → Run commands in Termux environment**
+   (or tap *Grant permission* in the Build tab).
+3. In Termux, `allow-external-apps=true` must be set in
+   `~/.termux/termux.properties` (already set on Jon's phone), and run
+   `termux-setup-storage` once so build outputs reach Downloads.
+4. Optional: Build tab → *Grant output folder* → pick
+   `Downloads/ApkManager`, so built APKs and build logs import in one tap.
+5. F-Droid tab → *Sync index* (first sync downloads the ~79 MB index,
+   much less gzipped, then caches it).
+
+## Versioning
+
+Semver: GitHub release tags `vX.Y.Z` match `versionName`; `versionCode`
+increments by 1 every release. Bump both in `AndroidManifest.xml`
+(and `VERSION` in `ui/MainActivity.java`), rebuild, publish a release
+with the APK asset — installed copies self-update from it.
+
+## Build
+
+Desktop/VM (JDK 17 + Android SDK build-tools 34 + platform 34):
+
+```bash
+export JAVA_HOME=/path/to/jdk17
+export ANDROID_SDK=/path/to/android-sdk
+./test.sh     # JVM tests; optional arg = path to a real index-v2.json
+./build.sh    # -> build/edroid.apk (debug-signed)
+```
+
+On the phone, inside Termux (uses the installed JDK/aapt2/SDK;
+`tools/zipalign.py` replaces the missing Termux zipalign package):
+
+```bash
+cd ~/edroid && ./build-on-phone.sh
+```
+
+## Publish (Jon)
+
+The repo `jon44ai-svg/edroid` already exists (empty, public). From
+Termux, with this source extracted at `~/edroid`:
+
+```bash
+cd ~/edroid
+git init -b main
+git add -A
+git commit -m "eDroid 1.0.0"
+git remote add origin https://github.com/jon44ai-svg/edroid.git
+git push -u origin main
+```
+
+(If the extracted source already has a `.git`, skip `git init`/commit and
+just add the remote and push.) Git will ask for your GitHub username and
+a personal access token as the password.
+
+Then create the release so self-update works — on github.com:
+**jon44ai-svg/edroid → Releases → Create a new release → tag `v1.0.0` →
+attach `edroid.apk` → Publish**. Or with the GitHub CLI in Termux
+(`pkg install gh`, `gh auth login`):
+
+```bash
+gh release create v1.0.0 ~/storage/downloads/edroid.apk \
+  --repo jon44ai-svg/edroid --title "eDroid 1.0.0" \
+  --notes "First release: F-Droid + GitHub + Termux compile + zips + logs. 3 permissions."
+```
+
+Alternatively, connect GitHub in Muse and select the `edroid` repo, and
+Quill can push and publish for you.
+
+## Layout
+
+```
+src/com/jon/edroid/
+  model/    ApkEntry, FdroidApp, Github, VersionCmp, Names
+  json/     streaming JSON reader + generic parser/writer (no org.json)
+  net/      Http (progress+sha256), FdroidRepo, GithubClient
+  store/    Library, ZipStore, LogStore, Settings, Downloads
+  termux/   TermuxBridge (RUN_COMMAND), BuildScripts
+  provider/ ApkFileProvider (install URIs, no AndroidX)
+  ui/       MainActivity (6 tabs, programmatic UI)
+tests/      JVM test harness (plain main, no JUnit)
+tools/      zipalign.py for Termux rebuilds
+```
+
+See `PLAN.md` for the design notes.
