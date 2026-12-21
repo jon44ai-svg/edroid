@@ -26,9 +26,21 @@ public class BuildHistory {
         public String apkSha256 = "";
         public String logPath = "";
         public String excerpt = "";
+        /** R22 live/last step ("Kotlin compile (phase 1/2)", …). */
+        public String currentStep = "";
+        public long stepUpdatedAt = 0;
+
+        public boolean isRunning() { return "running".equals(status); }
+
+        /** Elapsed so far for a running build; total once finished. */
+        public long elapsedMs(long now) {
+            if (finishedAt > startedAt) return finishedAt - startedAt;
+            if (isRunning() && startedAt > 0) return Math.max(0, now - startedAt);
+            return 0;
+        }
 
         public long durationMs() {
-            return finishedAt > startedAt ? finishedAt - startedAt : 0;
+            return elapsedMs(System.currentTimeMillis());
         }
 
         Map<String, Object> toMap() {
@@ -40,6 +52,8 @@ public class BuildHistory {
             m.put("exit_code", (long) exitCode); m.put("apk_path", apkPath);
             m.put("apk_size", apkSize); m.put("apk_sha256", apkSha256);
             m.put("log_path", logPath); m.put("excerpt", excerpt);
+            m.put("current_step", currentStep);
+            m.put("step_updated_at", stepUpdatedAt);
             return m;
         }
 
@@ -60,6 +74,8 @@ public class BuildHistory {
             e.apkSha256 = Json.asString(m.get("apk_sha256"));
             e.logPath = Json.asString(m.get("log_path"));
             e.excerpt = Json.asString(m.get("excerpt"));
+            e.currentStep = Json.asString(m.get("current_step"));
+            e.stepUpdatedAt = Json.asLong(m.get("step_updated_at"));
             return e;
         }
     }
@@ -126,6 +142,8 @@ public class BuildHistory {
         e.computeProfile = computeProfile == null ? "balanced" : computeProfile;
         e.startedAt = System.currentTimeMillis();
         e.status = "running";
+        e.currentStep = "Sent to Termux";
+        e.stepUpdatedAt = e.startedAt;
         entries.add(e);
         while (entries.size() > MAX_ENTRIES) entries.remove(0);
         save();
@@ -138,6 +156,8 @@ public class BuildHistory {
             e.finishedAt = System.currentTimeMillis();
             e.exitCode = exitCode;
             e.status = exitCode == 0 ? "success" : "failure";
+            e.currentStep = exitCode == 0 ? "Finished" : "Failed (exit " + exitCode + ")";
+            e.stepUpdatedAt = e.finishedAt;
             if (stdoutTail != null) {
                 e.excerpt = stdoutTail.length() > 2000
                         ? stdoutTail.substring(stdoutTail.length() - 2000) : stdoutTail;
@@ -160,6 +180,47 @@ public class BuildHistory {
         return (nl >= 0 ? rest.substring(0, nl) : rest).trim();
     }
 
+    /** R22: record the live step for a running entry. Returns true if changed. */
+    public synchronized boolean updateStep(String id, String step, long updatedAt) {
+        if (step == null || step.trim().isEmpty()) return false;
+        for (Entry e : entries) {
+            if (!e.id.equals(id)) continue;
+            if (!e.isRunning()) return false;
+            if (step.equals(e.currentStep) && updatedAt <= e.stepUpdatedAt)
+                return false;
+            e.currentStep = step;
+            e.stepUpdatedAt = updatedAt > 0 ? updatedAt : System.currentTimeMillis();
+            save();
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * An entry marked interrupted because eDroid restarted (e.g. self-update)
+     * while Termux kept building: live log activity revives it to running.
+     * The eventual Termux callback still finishes it with the real exit code.
+     */
+    public synchronized boolean revive(String id, String step, long updatedAt) {
+        for (Entry e : entries) {
+            if (!e.id.equals(id)) continue;
+            if (!"interrupted".equals(e.status)) return false;
+            e.status = "running";
+            e.finishedAt = 0;
+            e.exitCode = -999;
+            if (step != null && !step.trim().isEmpty()) e.currentStep = step;
+            e.stepUpdatedAt = updatedAt > 0 ? updatedAt : System.currentTimeMillis();
+            save();
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized Entry find(String id) {
+        for (Entry e : entries) if (e.id.equals(id)) return e;
+        return null;
+    }
+
     /** Entries still running from a previous process = interrupted. */
     public synchronized int markInterrupted() {
         int marked = 0;
@@ -167,6 +228,8 @@ public class BuildHistory {
             if ("running".equals(e.status)) {
                 e.status = "interrupted";
                 if (e.finishedAt == 0) e.finishedAt = e.startedAt;
+                e.currentStep = "Interrupted (no result reported)";
+                e.stepUpdatedAt = System.currentTimeMillis();
                 marked++;
             }
         }

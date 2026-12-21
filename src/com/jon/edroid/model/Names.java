@@ -113,6 +113,17 @@ public final class Names {
         return String.format("%.1f %s", v, u[i]);
     }
 
+    /** 0s, 45s, 12m 05s, 1h 03m 09s — live build elapsed/duration. */
+    public static String humanDuration(long ms) {
+        long secs = Math.max(0, ms / 1000);
+        long h = secs / 3600, m = (secs % 3600) / 60, s = secs % 60;
+        if (h > 0) return h + "h " + pad2(m) + "m " + pad2(s) + "s";
+        if (m > 0) return m + "m " + pad2(s) + "s";
+        return s + "s";
+    }
+
+    private static String pad2(long v) { return v < 10 ? "0" + v : "" + v; }
+
     public static String shortSha(String sha) {
         return sha == null || sha.length() <= 12 ? (sha == null ? "" : sha) : sha.substring(0, 12) + "…";
     }

@@ -36,14 +36,23 @@ public final class BuildScripts {
             + "OUT=\"$HOME/storage/downloads/ApkManager\"\n"
             + "mkdir -p \"$OUT/apks\" \"$OUT/logs\" \"$OUT/zips\" \"$HOME/edroid-builds\"\n"
             + "LOG=\"$OUT/logs/$JOB-$(date +%Y%m%d-%H%M%S).log\"\n"
+            + "STATUS=\"$OUT/logs/$JOB.status\"\n"
+            + "edroid_step() {\n"
+            + "  printf 'job=%s\\nstep=%s\\nupdated=%s\\nlog=%s\\n' \"$JOB\" \"$1\""
+            + " \"$(date +%s)\" \"$(basename \"$LOG\")\" > \"$STATUS.tmp\" 2>/dev/null"
+            + " && mv \"$STATUS.tmp\" \"$STATUS\" 2>/dev/null || true\n"
+            + "  echo \"EDROID_STEP: $1\"\n"
+            + "}\n"
             + "echo \"== eDroid job: $JOB ==\"\n"
-            + "echo \"log: $LOG\"\n";
+            + "echo \"log: $LOG\"\n"
+            + "edroid_step \"Starting\"\n";
     }
 
     private static String footer() {
         return "RC=${PIPESTATUS[0]}\n"
             + "echo \"\"\n"
-            + "if [ \"$RC\" -eq 0 ]; then echo \"BUILD OK\"; else echo \"BUILD FAILED (exit $RC)\"; fi\n"
+            + "if [ \"$RC\" -eq 0 ]; then edroid_step \"Finished\"; echo \"BUILD OK\";"
+            + " else edroid_step \"Failed (exit $RC)\"; echo \"BUILD FAILED (exit $RC)\"; fi\n"
             + "echo \"log saved: $LOG\"\n"
             + "exit $RC\n";
     }
@@ -51,7 +60,8 @@ public final class BuildScripts {
     /** Collect built APKs into $OUT/apks. Also picks up the Grayjay script's
      *  well-known output in $HOME (it copies there + Downloads itself). */
     private static String collectApks() {
-        return "echo \"-- collecting APKs --\"\n"
+        return "edroid_step \"Collecting APKs\"\n"
+            + "echo \"-- collecting APKs --\"\n"
             + "FOUND=0\n"
             + "for APK in $(find . -name '*.apk' -not -path '*/intermediates/*' 2>/dev/null); do\n"
             + "  cp -v \"$APK\" \"$OUT/apks/$JOB-$(basename \"$APK\")\" && FOUND=1\n"
@@ -88,6 +98,7 @@ public final class BuildScripts {
             + "  echo \"found build-on-phone.sh: $SCRIPT\"\n"
             + "  echo \"using script route: bash build-on-phone.sh install\""
             + " \"(supported entry; skipping generic gradle task " + task + ")\"\n"
+            + "  edroid_step \"Running build-on-phone.sh\"\n"
             + "  (cd \"$(dirname \"$SCRIPT\")\" && bash ./build-on-phone.sh install)\n"
             + collectApks()
             + "else\n"
@@ -102,15 +113,18 @@ public final class BuildScripts {
             + "if command -v aapt2 >/dev/null 2>&1; then AAPT2_ARG=\"-Pandroid.aapt2FromMavenOverride=$(command -v aapt2)\"; echo \"using Termux aapt2: $(command -v aapt2)\"; fi\n"
             + "export GRADLE_OPTS=\"-Xmx2g -Dorg.gradle.workers.max=1\"\n"
             + "if [ -f ./gradlew ]; then\n"
+            + "  edroid_step \"Running Gradle task " + task + "\"\n"
             + "  echo \"running gradle task " + task + " via bash ./gradlew (workers=1, heap caps for phone)\"\n"
             + "  bash ./gradlew --max-workers=1 -Dorg.gradle.jvmargs=-Xmx2g"
             + " -Dkotlin.daemon.jvm.options=-Xmx1536m $AAPT2_ARG " + q(task)
             + " || { RC=$?; echo \"ERROR: gradle task " + task + " failed (exit $RC)\"; "
             + flavorHint.trim() + "; exit $RC; }\n"
             + "elif [ -f ./build.sh ]; then\n"
+            + "  edroid_step \"Running build.sh\"\n"
             + "  echo \"running: bash build.sh\"\n"
             + "  bash build.sh\n"
             + "elif command -v gradle >/dev/null 2>&1; then\n"
+            + "  edroid_step \"Running Gradle task " + task + "\"\n"
             + "  gradle --max-workers=1 -Dorg.gradle.jvmargs=-Xmx2g $AAPT2_ARG " + q(task)
             + " || { RC=$?; echo \"ERROR: gradle task " + task + " failed (exit $RC)\"; "
             + flavorHint.trim() + "; exit $RC; }\n"
@@ -140,13 +154,16 @@ public final class BuildScripts {
         String name = Names.jobName(gitUrl);
         String body = "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
             + "if [ -d \"$DIR/.git\" ]; then\n"
+            + "  edroid_step \"Updating repo\"\n"
             + "  echo \"updating $DIR\"\n"
             + "  git -C \"$DIR\" pull --ff-only || echo \"pull failed, building current checkout\"\n"
             + "else\n"
+            + "  edroid_step \"Cloning repo\"\n"
             + "  echo \"cloning \"" + q(gitUrl) + "\n"
             + "  git clone --depth 1 " + q(gitUrl) + " \"$DIR\"\n"
             + "fi\n"
             + "cd \"$DIR\"\n"
+            + "edroid_step \"Building\"\n"
             + buildStep(gradleTask);
         return wrap(name, body, profile);
     }
@@ -159,6 +176,7 @@ public final class BuildScripts {
         if (items == null || items.isEmpty()) return "";
         StringBuilder sb = new StringBuilder();
         sb.append("OVR=\"$HOME/storage/downloads/ApkManager/overrides\"\n");
+        sb.append("edroid_step \"Applying overrides/patches\"\n");
         sb.append("echo \"-- applying eDroid overrides/patches --\"\n");
         for (String[] it : items) {
             String kind = it[0], file = it[1], target = it[2], name = it[3];
@@ -225,13 +243,16 @@ public final class BuildScripts {
             + "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
             + "[ -f \"$ZIP\" ] || { echo \"ERROR: zip not found: $ZIP\"; exit 2; }\n"
             + "mkdir -p \"$DIR\"\n"
+            + "edroid_step \"Hashing zip\"\n"
             + "ZIP_SHA=$(sha256sum \"$ZIP\" | cut -d' ' -f1)\n"
             + "echo \"zip sha256: $ZIP_SHA\"\n"
             + "STAMP=\"$DIR/.edroid-zip.sha256\"\n"
             + "if [ -f \"$STAMP\" ] && [ \"$(cat \"$STAMP\")\" = \"$ZIP_SHA\" ]"
             + " && [ -f \"$DIR/build-on-phone.sh\" ]; then\n"
+            + "  edroid_step \"Cached extraction (skipping unzip)\"\n"
             + "  echo \"zip unchanged: cached extraction, skipping unzip (build cache preserved)\"\n"
             + "else\n"
+            + "  edroid_step \"Extracting zip\"\n"
             + "  echo \"unzipping $ZIP -> $DIR (over existing tree, cache preserved)\"\n"
             + "  FF=\"$(find \"$DIR\" -path '*app/aar/ffmpeg-kit.aar' -size +1M 2>/dev/null | head -1)\"\n"
             + "  [ -n \"$FF\" ] && cp \"$FF\" \"$DIR/.ffmpeg-kit.aar.bak\" || true\n"
@@ -246,6 +267,7 @@ public final class BuildScripts {
             + "cd \"$DIR\"\n"
             + (applyStep == null ? "" : applyStep)
             + "[ -f ./build-on-phone.sh ] && echo \"build-on-phone.sh sha256: $(sha256sum ./build-on-phone.sh | cut -d' ' -f1)\" || true\n"
+            + "edroid_step \"Building\"\n"
             + buildStep(gradleTask);
         return wrap(name, body, profile);
     }

@@ -22,4 +22,14 @@ public class Settings {
 
     public String buildFolderUri() { return p.getString("buildFolderUri", ""); }
     public void setBuildFolderUri(String v) { p.edit().putString("buildFolderUri", v).apply(); }
+
+    /** R22: show HH:mm next to dates (build history, zips, library). */
+    public boolean showTimeNextToDates() { return p.getBoolean("showTimeNextToDates", true); }
+    public void setShowTimeNextToDates(boolean v) {
+        p.edit().putBoolean("showTimeNextToDates", v).apply();
+    }
+
+    /** R22: small UI animations (tab fade/slide, button press, pulse). */
+    public boolean animations() { return p.getBoolean("animations", true); }
+    public void setAnimations(boolean v) { p.edit().putBoolean("animations", v).apply(); }
 }

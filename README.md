@@ -95,6 +95,21 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.0.5** (2026-12-22) — UI/UX polish + live build progress:
+  rounded pill buttons/tabs/cards/inputs with ripple + press
+  animation, tab fade/slide with staggered cards, segmented compute
+  selector; a "Building now" card with pulsing dot, live elapsed
+  time (ticking every second, also in history rows and the detail
+  dialog) and the current step. The Termux wrapper writes
+  `Downloads/ApkManager/logs/<job>.status` at each coarse step
+  (hashing/extracting/building/collecting/…); eDroid polls it plus
+  the build-log tail (via the output-folder grant) and infers finer
+  steps (Kotlin compile phase 1/2, dex+package phase 2/2, Gradle
+  tasks, cached steps). A build marked interrupted by an eDroid
+  restart revives to running when the log shows Termux still
+  building. New Settings dialog (header button): "Show time next
+  to dates" toggle (default on, `yyyy-MM-dd HH:mm`) and an
+  Animations toggle.
 - **v1.0.4** (2026-12-22) — duplicate-download zip names handled:
   `name (5).zip` imports as canonical `name.zip` (replacing the
   previous copy; identical bytes detected by sha256), the build job

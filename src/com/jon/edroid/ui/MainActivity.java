@@ -2,8 +2,11 @@ package com.jon.edroid.ui;
 
 import android.app.*;
 import android.content.*;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.*;
@@ -24,8 +27,8 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.4";
-    static final int VERSION_CODE = 5;
+    static final String VERSION = "1.0.5";
+    static final int VERSION_CODE = 6;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -42,7 +45,30 @@ public class MainActivity extends Activity {
     private final Map<String, String> pendingJobs = new HashMap<String, String>();
     private TermuxBridge termux;
     private final ExecutorService exec = Executors.newSingleThreadExecutor();
+    private final ExecutorService pollExec = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    // R22 live build views: elapsed/step text updated once a second
+    // without rebuilding the screen (scroll/inputs stay put).
+    private static class LiveView {
+        String entryId;
+        TextView elapsedView;
+        TextView stepView;
+        TextView metaView;
+    }
+    private final List<LiveView> liveViews = new ArrayList<LiveView>();
+    private TextView detailLiveView;
+    private String detailEntryId = "";
+    private boolean pollingSteps = false;
+    private int liveTick = 0;
+    private final Runnable liveTicker = new Runnable() {
+        public void run() {
+            liveTick++;
+            updateLiveViews();
+            if (liveTick % 2 == 0) pollRunningSteps();
+            main.postDelayed(this, 1000);
+        }
+    };
 
     private TextView statusView;
     private ProgressBar progress;
@@ -118,6 +144,7 @@ public class MainActivity extends Activity {
         });
         termux.register();
         buildLayout();
+        main.postDelayed(liveTicker, 1000);
         log("app", "eDroid " + VERSION + " started; Termux "
                 + (termux.isInstalled() ? termux.version() : "not installed")
                 + ", RUN_COMMAND " + (termux.hasPermission() ? "granted" : "not granted"));
@@ -131,8 +158,10 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        main.removeCallbacks(liveTicker);
         termux.unregister();
         exec.shutdownNow();
+        pollExec.shutdownNow();
         super.onDestroy();
     }
 
@@ -152,21 +181,79 @@ public class MainActivity extends Activity {
         }}, done);
     }
 
-    // ---------- layout helpers ----------
+    // ---------- layout helpers (R22 polish: rounded pills/cards) ----------
+
+    private static final int COL_BG = 0xFF0F1411;
+    private static final int COL_SURFACE = 0xFF1C2420;
+    private static final int COL_SURFACE2 = 0xFF26312B;
+    private static final int COL_STROKE = 0xFF334139;
+    private static final int COL_ACCENT = 0xFFA5D6A7;
+    private static final int COL_ACCENT_DARK = 0xFF1B2E1F;
+    private static final int COL_TEXT = 0xFFF2F5F2;
+    private static final int COL_MUTED = 0xFFAAB5AD;
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    private GradientDrawable rounded(int fill, int stroke, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.RECTANGLE);
+        g.setColor(fill);
+        g.setCornerRadius(dp(radiusDp));
+        if (stroke != 0) g.setStroke(Math.max(1, dp(1)), stroke);
+        return g;
+    }
+
+    private RippleDrawable ripple(int fill, int stroke, int radiusDp) {
+        GradientDrawable mask = rounded(0xFFFFFFFF, 0, radiusDp);
+        return new RippleDrawable(ColorStateList.valueOf(0x40A5D6A7),
+                rounded(fill, stroke, radiusDp), mask);
+    }
+
+    private void stylePill(Button b, boolean selected) {
+        b.setBackground(selected
+                ? ripple(COL_ACCENT, 0, 999)
+                : ripple(COL_SURFACE2, COL_STROKE, 999));
+        b.setTextColor(selected ? COL_ACCENT_DARK : COL_TEXT);
+        if (selected) b.setTypeface(Typeface.DEFAULT_BOLD);
+        else b.setTypeface(Typeface.DEFAULT);
+    }
+
+    private void pressAnim(final View v) {
+        if (settings == null || !settings.animations()) return;
+        v.animate().scaleX(0.97f).scaleY(0.97f).setDuration(70)
+                .withEndAction(new Runnable() { public void run() {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
+                }}).start();
+    }
 
     private void buildLayout() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF121212);
+        root.setBackgroundColor(COL_BG);
 
-        TextView title = tv("eDroid  v" + VERSION, 20, true, 0xFFA5D6A7);
-        title.setPadding(dp(12), dp(10), dp(12), 0);
-        root.addView(title);
-        statusView = tv("", 13, false, 0xFFCCCCCC);
-        statusView.setPadding(dp(12), dp(2), dp(12), dp(6));
-        root.addView(statusView);
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(14), dp(10), dp(10), dp(2));
+        TextView title = tv("eDroid  v" + VERSION, 21, true, COL_ACCENT);
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button settingsBtn = btn("Settings", new View.OnClickListener() {
+            public void onClick(View v) { showSettings(); }
+        });
+        settingsBtn.setTextSize(12);
+        settingsBtn.setMinHeight(dp(40));
+        header.addView(settingsBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(header);
+
+        statusView = tv("", 13, false, 0xFFD7E2D9);
+        statusView.setBackground(rounded(COL_SURFACE, COL_STROKE, 16));
+        statusView.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.setMargins(dp(10), dp(4), dp(10), dp(4));
+        root.addView(statusView, statusLp);
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
         progress.setVisibility(View.GONE);
@@ -182,22 +269,76 @@ public class MainActivity extends Activity {
 
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setBackgroundColor(0xFF1B1B1B);
+        tabs.setBackgroundColor(COL_SURFACE);
+        tabs.setPadding(dp(6), dp(6), dp(6), dp(8));
         String[] names = {"Library", "F-Droid", "GitHub", "Build", "Zips", "Logs"};
         for (final String name : names) {
             Button b = new Button(this);
             b.setText(name);
-            b.setTextSize(12);
+            b.setTextSize(11);
             b.setAllCaps(false);
+            b.setSingleLine(true);
+            b.setMinHeight(dp(44));
+            b.setMinWidth(0);
+            b.setPadding(dp(2), dp(6), dp(2), dp(6));
             b.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) { tab = name; refresh(); }
+                public void onClick(View v) {
+                    pressAnim(v);
+                    if (!tab.equals(name)) { tab = name; refresh(); }
+                }
             });
             tabButtons.add(b);
-            tabs.addView(b, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(2), 0, dp(2), 0);
+            tabs.addView(b, lp);
         }
         root.addView(tabs);
         setContentView(root);
+    }
+
+    /** R22 settings: date-time display + animations. */
+    private void showSettings() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(6));
+        final Switch showTime = new Switch(this);
+        showTime.setText("Show time next to dates");
+        showTime.setTextColor(COL_TEXT);
+        showTime.setTextSize(15);
+        showTime.setChecked(settings.showTimeNextToDates());
+        final TextView example = tv("", 12, false, COL_MUTED);
+        example.setPadding(dp(4), dp(2), 0, dp(10));
+        final Runnable updateExample = new Runnable() { public void run() {
+            example.setText("Example: " + date(System.currentTimeMillis()));
+        }};
+        showTime.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                settings.setShowTimeNextToDates(checked);
+                updateExample.run();
+                refresh();
+            }
+        });
+        box.addView(showTime);
+        box.addView(example);
+        updateExample.run();
+        final Switch anims = new Switch(this);
+        anims.setText("Animations");
+        anims.setTextColor(COL_TEXT);
+        anims.setTextSize(15);
+        anims.setChecked(settings.animations());
+        anims.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                settings.setAnimations(checked);
+                refresh();
+            }
+        });
+        box.addView(anims);
+        box.addView(tv("Small fade/slide on tab changes, button press "
+                + "feedback, and a pulsing dot on running builds.",
+                12, false, COL_MUTED));
+        new AlertDialog.Builder(this).setTitle("Settings").setView(box)
+                .setPositiveButton("Done", null).show();
     }
 
     private TextView tv(String text, int sp, boolean bold, int color) {
@@ -205,25 +346,38 @@ public class MainActivity extends Activity {
         t.setText(text);
         t.setTextSize(sp);
         t.setTextColor(color);
+        t.setLineSpacing(0, 1.08f);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
     }
 
-    private Button btn(String text, View.OnClickListener l) {
+    private Button btn(String text, final View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(text);
         b.setTextSize(13);
         b.setAllCaps(false);
-        b.setOnClickListener(l);
+        b.setMinHeight(dp(48));
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        stylePill(b, false);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                pressAnim(v);
+                if (l != null) l.onClick(v);
+            }
+        });
         return b;
     }
 
     private LinearLayout buttonRow(Button... buttons) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        for (Button b : buttons)
-            row.addView(b, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.setPadding(0, dp(3), 0, dp(3));
+        for (Button b : buttons) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            row.addView(b, lp);
+        }
         return row;
     }
 
@@ -232,8 +386,14 @@ public class MainActivity extends Activity {
         e.setHint(hint);
         e.setText(value);
         e.setTextSize(14);
-        e.setTextColor(0xFFFFFFFF);
-        e.setHintTextColor(0xFF888888);
+        e.setTextColor(COL_TEXT);
+        e.setHintTextColor(0xFF7E8A81);
+        e.setBackground(rounded(COL_SURFACE2, COL_STROKE, 16));
+        e.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(3), dp(4), dp(3), dp(4));
+        e.setLayoutParams(lp);
         if (multiline) { e.setMinLines(2); e.setGravity(Gravity.TOP); }
         else e.setSingleLine(true);
         return e;
@@ -242,18 +402,20 @@ public class MainActivity extends Activity {
     private LinearLayout card() {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackgroundColor(0xFF1E1E1E);
-        c.setPadding(dp(10), dp(8), dp(10), dp(8));
+        c.setBackground(rounded(COL_SURFACE, COL_STROKE, 22));
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+        c.setElevation(dp(2));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, dp(4), 0, dp(4));
+        lp.setMargins(0, dp(5), 0, dp(5));
         c.setLayoutParams(lp);
         return c;
     }
 
     private void refresh() {
         for (Button b : tabButtons)
-            b.setTextColor(b.getText().toString().equals(tab) ? 0xFFA5D6A7 : 0xFFAAAAAA);
+            stylePill(b, b.getText().toString().equals(tab));
+        liveViews.clear();
         content.removeAllViews();
         if (tab.equals("Library")) buildLibraryScreen(content);
         else if (tab.equals("F-Droid")) buildFdroidScreen(content);
@@ -261,6 +423,16 @@ public class MainActivity extends Activity {
         else if (tab.equals("Build")) buildBuildScreen(content);
         else if (tab.equals("Zips")) buildZipsScreen(content);
         else buildLogsScreen(content);
+        if (settings != null && settings.animations()) {
+            for (int i = 0; i < content.getChildCount(); i++) {
+                View child = content.getChildAt(i);
+                child.setAlpha(0f);
+                child.setTranslationY(dp(10));
+                child.animate().alpha(1f).translationY(0)
+                        .setDuration(180).setStartDelay(Math.min(i * 28, 220)).start();
+            }
+        }
+        updateLiveViews();
     }
 
     // ---------- async / status / log ----------
@@ -332,8 +504,12 @@ public class MainActivity extends Activity {
         return s.length() <= max ? s : "…" + s.substring(s.length() - max);
     }
 
-    private static String date(long ms) {
-        return ms <= 0 ? "" : new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(ms));
+    /** Date, with HH:mm when the Settings toggle is on (R22). */
+    private String date(long ms) {
+        if (ms <= 0) return "";
+        String pattern = settings != null && settings.showTimeNextToDates()
+                ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd";
+        return new SimpleDateFormat(pattern, Locale.US).format(new Date(ms));
     }
 
     private void confirm(String title, String msg, final Runnable yes) {
@@ -832,9 +1008,12 @@ public class MainActivity extends Activity {
         buildHistory.start(jobId, label, zipSha256, settings.computeProfile());
         log("build", "build started: " + label + " profile=" + settings.computeProfile()
                 + (zipSha256.isEmpty() ? "" : " zip sha " + Names.shortSha(zipSha256)));
+        if (tab.equals("Build")) refresh();
     }
 
     private void buildBuildScreen(LinearLayout root) {
+        LinearLayout running = runningCard();
+        if (running != null) root.addView(running);
         root.addView(computeCard());
         root.addView(historyCard());
         LinearLayout st = card();
@@ -940,54 +1119,149 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         for (int i = 0; i < profiles.length; i++) {
             final String profile = profiles[i];
-            Button b = btn((settings.computeProfile().equals(profile) ? "● " : "○ ")
-                    + labels[i], new View.OnClickListener() {
+            Button b = btn(labels[i], new View.OnClickListener() {
                 public void onClick(View v) {
                     settings.setComputeProfile(profile);
                     status("Compute profile: " + profile);
                     refresh();
                 }
             });
-            row.addView(b, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            stylePill(b, settings.computeProfile().equals(profile));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(3), dp(4), dp(3), dp(2));
+            row.addView(b, lp);
         }
         c.addView(row);
         return c;
     }
 
+    /** R22 running-build card: live elapsed + current step. */
+    private LinearLayout runningCard() {
+        BuildHistory.Entry running = null;
+        for (BuildHistory.Entry e : buildHistory.list())
+            if (e.isRunning()) { running = e; break; }
+        if (running == null) return null;
+        final BuildHistory.Entry e = running;
+        LinearLayout c = card();
+        c.setBackground(rounded(COL_SURFACE, COL_ACCENT, 22));
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView dot = tv("●", 14, true, COL_ACCENT);
+        titleRow.addView(dot);
+        if (settings.animations()) {
+            dot.animate().alpha(0.25f).setDuration(650)
+                    .withEndAction(new Runnable() { public void run() {
+                        if (dot.isAttachedToWindow())
+                            dot.animate().alpha(1f).setDuration(650)
+                                    .withEndAction(this).start();
+                    }}).start();
+        }
+        TextView title = tv("  Building now — " + e.name, 16, true, COL_TEXT);
+        titleRow.addView(title);
+        c.addView(titleRow);
+        TextView elapsed = tv(Names.humanDuration(e.durationMs()), 26, true, COL_ACCENT);
+        c.addView(elapsed);
+        TextView step = tv(stepText(e), 14, false, COL_TEXT);
+        c.addView(step);
+        c.addView(tv("Started " + date(e.startedAt) + " · " + e.computeProfile
+                + (e.zipSha256.isEmpty() ? "" : " · zip " + Names.shortSha(e.zipSha256)),
+                12, false, COL_MUTED));
+        if (settings.buildFolderUri().isEmpty()) {
+            c.addView(tv("Live step needs the output folder grant "
+                    + "(Downloads/ApkManager) so eDroid can read the build "
+                    + "status/log Termux writes there.", 12, false, COL_MUTED));
+            c.addView(buttonRow(btn("Grant output folder", new View.OnClickListener() {
+                public void onClick(View v) {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                    startActivityForResult(i, REQ_FOLDER);
+                }
+            })));
+        }
+        c.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showHistoryDetail(e); }
+        });
+        LiveView lv = new LiveView();
+        lv.entryId = e.id; lv.elapsedView = elapsed; lv.stepView = step;
+        liveViews.add(lv);
+        return c;
+    }
+
+    private String stepText(BuildHistory.Entry e) {
+        if (e.currentStep != null && !e.currentStep.isEmpty())
+            return "Step: " + e.currentStep;
+        return e.isRunning() ? "Step: waiting for Termux…" : "";
+    }
+
+    private String historyMeta(BuildHistory.Entry e) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(e.status);
+        if (!e.isRunning() && e.exitCode != -999)
+            sb.append(" (exit ").append(e.exitCode).append(")");
+        sb.append(" · ").append(date(e.startedAt));
+        sb.append(" · ").append(Names.humanDuration(e.durationMs()));
+        if (e.currentStep != null && !e.currentStep.isEmpty())
+            sb.append(" · ").append(e.currentStep);
+        sb.append(" · ").append(e.computeProfile);
+        return sb.toString();
+    }
+
     /** R19 build history: previous builds, success/failure, tap for detail. */
     private LinearLayout historyCard() {
         LinearLayout c = card();
-        c.addView(tv("Build history", 16, true, 0xFFFFFFFF));
+        c.addView(tv("Build history", 16, true, COL_TEXT));
         final List<BuildHistory.Entry> entries = buildHistory.list();
         if (entries.isEmpty()) {
             c.addView(tv("No builds yet. Builds you start here are recorded with "
-                    + "duration, compute profile and success/failure.",
-                    12, false, 0xFFAAAAAA));
+                    + "duration, current step, compute profile and success/failure.",
+                    12, false, COL_MUTED));
             return c;
         }
         int shown = 0;
         for (final BuildHistory.Entry e : entries) {
             if (++shown > 15) break;
-            String icon = "success".equals(e.status) ? "✓"
-                    : "failure".equals(e.status) ? "✗"
-                    : "running".equals(e.status) ? "…" : "?";
-            long secs = e.durationMs() / 1000;
-            String line = icon + " " + e.name + " · " + e.status
-                    + (e.exitCode != -999 && !"running".equals(e.status)
-                        ? " (exit " + e.exitCode + ")" : "")
-                    + " · " + date(e.startedAt)
-                    + (secs > 0 ? " · " + (secs / 60) + "m " + (secs % 60) + "s" : "")
-                    + " · " + e.computeProfile;
-            Button b = btn(line, new View.OnClickListener() {
-                public void onClick(View v) { showHistoryDetail(e); }
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setBackground(ripple(COL_SURFACE2, COL_STROKE, 18));
+            row.setPadding(dp(12), dp(9), dp(12), dp(9));
+            row.setMinimumHeight(dp(56));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(dp(2), dp(4), dp(2), dp(4));
+            row.setLayoutParams(lp);
+            String icon = "success".equals(e.status) ? "✓ "
+                    : "failure".equals(e.status) ? "✗ "
+                    : "running".equals(e.status) ? "● " : "? ";
+            int iconColor = "success".equals(e.status) ? COL_ACCENT
+                    : "failure".equals(e.status) ? 0xFFEF9A9A
+                    : "running".equals(e.status) ? 0xFFFFCC80 : COL_MUTED;
+            LinearLayout nameRow = new LinearLayout(this);
+            nameRow.setOrientation(LinearLayout.HORIZONTAL);
+            nameRow.addView(tv(icon, 14, true, iconColor));
+            nameRow.addView(tv(e.name, 14, true, COL_TEXT));
+            row.addView(nameRow);
+            TextView meta = tv(historyMeta(e), 12, false, COL_MUTED);
+            row.addView(meta);
+            row.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    pressAnim(v);
+                    showHistoryDetail(e);
+                }
             });
-            b.setGravity(Gravity.START);
-            c.addView(b);
+            c.addView(row);
+            if (e.isRunning()) {
+                LiveView lv = new LiveView();
+                lv.entryId = e.id; lv.metaView = meta;
+                liveViews.add(lv);
+            }
         }
         if (entries.size() > 15)
             c.addView(tv("…and " + (entries.size() - 15) + " older builds.",
-                    12, false, 0xFFAAAAAA));
+                    12, false, COL_MUTED));
         c.addView(buttonRow(btn("Clear history", new View.OnClickListener() {
             public void onClick(View v) {
                 confirm("Clear build history?", "Removes all recorded builds (logs stay).",
@@ -1000,13 +1274,25 @@ public class MainActivity extends Activity {
         return c;
     }
 
-    private void showHistoryDetail(final BuildHistory.Entry e) {
+    private String formatHistoryDetail(BuildHistory.Entry e) {
         StringBuilder sb = new StringBuilder();
         sb.append(e.name).append("\n");
-        sb.append("Status: ").append(e.status)
-          .append(" (exit ").append(e.exitCode).append(")\n");
+        sb.append("Status: ").append(e.status);
+        if (!e.isRunning() && e.exitCode != -999)
+            sb.append(" (exit ").append(e.exitCode).append(")");
+        sb.append("\n");
         sb.append("Started: ").append(date(e.startedAt)).append("\n");
-        sb.append("Duration: ").append(e.durationMs() / 1000).append("s\n");
+        if (e.finishedAt > e.startedAt)
+            sb.append("Finished: ").append(date(e.finishedAt)).append("\n");
+        sb.append(e.isRunning() ? "Elapsed: " : "Duration: ")
+          .append(Names.humanDuration(e.durationMs())).append("\n");
+        if (e.currentStep != null && !e.currentStep.isEmpty()) {
+            sb.append(e.isRunning() ? "Current step: " : "Last step: ")
+              .append(e.currentStep);
+            if (e.stepUpdatedAt > 0)
+                sb.append(" (").append(date(e.stepUpdatedAt)).append(")");
+            sb.append("\n");
+        }
         sb.append("Compute: ").append(e.computeProfile).append("\n");
         if (!e.zipSha256.isEmpty()) sb.append("Zip sha256: ").append(e.zipSha256).append("\n");
         if (!e.scriptSha256.isEmpty())
@@ -1014,7 +1300,168 @@ public class MainActivity extends Activity {
         if (!e.apkPath.isEmpty()) sb.append("APK: ").append(e.apkPath).append("\n");
         if (!e.logPath.isEmpty()) sb.append("Log: ").append(e.logPath).append("\n");
         if (!e.excerpt.isEmpty()) sb.append("\n--- output tail ---\n").append(e.excerpt);
-        showText("Build: " + e.name, sb.toString());
+        return sb.toString();
+    }
+
+    private void showHistoryDetail(final BuildHistory.Entry e) {
+        TextView t = tv(formatHistoryDetail(e), 13, false, COL_TEXT);
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setTextIsSelectable(true);
+        t.setPadding(dp(16), dp(10), dp(16), dp(10));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(t);
+        detailLiveView = t;
+        detailEntryId = e.id;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Build: " + e.name).setView(sv)
+                .setPositiveButton("Close", null).create();
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            public void onDismiss(DialogInterface d) {
+                if (e.id.equals(detailEntryId)) {
+                    detailLiveView = null;
+                    detailEntryId = "";
+                }
+            }
+        });
+        dialog.show();
+    }
+
+    /** Once-a-second refresh of elapsed/step text (no screen rebuild). */
+    private void updateLiveViews() {
+        if (buildHistory == null) return;
+        for (LiveView lv : liveViews) {
+            BuildHistory.Entry e = buildHistory.find(lv.entryId);
+            if (e == null) continue;
+            if (lv.elapsedView != null)
+                lv.elapsedView.setText(Names.humanDuration(e.durationMs()));
+            if (lv.stepView != null) lv.stepView.setText(stepText(e));
+            if (lv.metaView != null) lv.metaView.setText(historyMeta(e));
+        }
+        if (detailLiveView != null && !detailEntryId.isEmpty()) {
+            BuildHistory.Entry e = buildHistory.find(detailEntryId);
+            if (e != null) detailLiveView.setText(formatHistoryDetail(e));
+        }
+    }
+
+    /**
+     * R22: poll Downloads/ApkManager/logs (via the SAF output-folder grant)
+     * for the wrapper status file + build-log tail, and record the current
+     * step. Also revives an entry marked interrupted by an eDroid restart
+     * when the log shows Termux is still building. Without the grant there
+     * is nothing readable — the running card explains and offers the grant.
+     */
+    private void pollRunningSteps() {
+        if (pollingSteps || buildHistory == null) return;
+        final String treeStr = settings.buildFolderUri();
+        if (treeStr.isEmpty()) return;
+        final List<BuildHistory.Entry> targets = new ArrayList<BuildHistory.Entry>();
+        long now = System.currentTimeMillis();
+        for (BuildHistory.Entry e : buildHistory.list()) {
+            if (e.isRunning()) targets.add(e);
+            else if ("interrupted".equals(e.status)
+                    && now - e.startedAt < 6L * 3600 * 1000) targets.add(e);
+        }
+        if (targets.isEmpty()) return;
+        pollingSteps = true;
+        pollExec.execute(new Runnable() { public void run() {
+            try {
+                Uri tree = Uri.parse(treeStr);
+                String rootId = DocumentsContract.getTreeDocumentId(tree);
+                List<String[]> logs = null;
+                for (String[] child : treeChildren(tree, rootId)) {
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(child[2])
+                            && "logs".equals(child[1])) {
+                        logs = treeChildren(tree, child[0]);
+                        break;
+                    }
+                }
+                if (logs == null) return;
+                for (BuildHistory.Entry e : targets) {
+                    String job = Names.sanitize(e.name);
+                    String statusStep = "";
+                    String logName = "";
+                    long updatedAt = 0;
+                    for (String[] doc : logs) {
+                        if (doc[1] != null && doc[1].equals(job + ".status")) {
+                            String text = readTreeDocTail(treeStr, doc, 8192);
+                            Map<String, String> st = BuildStep.parseStatus(text);
+                            statusStep = st.get("step") == null ? "" : st.get("step");
+                            logName = st.get("log") == null ? "" : st.get("log");
+                            try {
+                                updatedAt = Long.parseLong(st.get("updated")) * 1000L;
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                    String[] logDoc = null;
+                    for (String[] doc : logs) {
+                        if (doc[1] == null) continue;
+                        if (!logName.isEmpty() && doc[1].equals(logName)) logDoc = doc;
+                        else if (logName.isEmpty() && doc[1].startsWith(job + "-")
+                                && doc[1].endsWith(".log")
+                                && (logDoc == null || doc[1].compareTo(logDoc[1]) > 0))
+                            logDoc = doc;
+                    }
+                    String inferred = "";
+                    long logModified = 0;
+                    if (logDoc != null) {
+                        inferred = BuildStep.inferFromLogTail(
+                                readTreeDocTail(treeStr, logDoc, 65536));
+                        logModified = treeDocModified(treeStr, logDoc);
+                    }
+                    String step = !inferred.isEmpty() ? inferred : statusStep;
+                    long at = Math.max(updatedAt, logModified);
+                    if (step.isEmpty()) continue;
+                    if (e.isRunning()) {
+                        buildHistory.updateStep(e.id, step,
+                                at > 0 ? at : System.currentTimeMillis());
+                    } else if (!"Finished".equals(step) && !"Failed".equals(step)
+                            && at > e.stepUpdatedAt) {
+                        if (buildHistory.revive(e.id, step, at))
+                            log("build", "build " + e.name
+                                    + " still running in Termux; revived from interrupted");
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                pollingSteps = false;
+                main.post(new Runnable() { public void run() { updateLiveViews(); } });
+            }
+        }});
+    }
+
+    private long treeDocModified(String treeStr, String[] doc) {
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(treeStr), doc[0]);
+        Cursor c = getContentResolver().query(uri, new String[]{
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED}, null, null, null);
+        if (c == null) return 0;
+        try {
+            return c.moveToFirst() ? c.getLong(0) : 0;
+        } catch (Exception e) {
+            return 0;
+        } finally { c.close(); }
+    }
+
+    /** Last maxBytes of a SAF document, without reading the whole log. */
+    private String readTreeDocTail(String treeStr, String[] doc, int maxBytes) {
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(treeStr), doc[0]);
+        ParcelFileDescriptor pfd = null;
+        try {
+            pfd = getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd == null) return "";
+            long size = pfd.getStatSize();
+            FileInputStream in = new FileInputStream(pfd.getFileDescriptor());
+            if (size > maxBytes) in.getChannel().position(size - maxBytes);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0 && out.size() < maxBytes)
+                out.write(buf, 0, Math.min(n, maxBytes - out.size()));
+            return out.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        } finally {
+            if (pfd != null) try { pfd.close(); } catch (Exception ignored) {}
+        }
     }
 
     /** R20 script editing / replacements / patches / diffs per zip. */

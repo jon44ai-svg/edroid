@@ -62,6 +62,31 @@ public class TestMain {
         eq("jobName zip", "grayjay-pitch-phone", Names.jobName("grayjay-pitch-phone.zip"));
         eq("jobName trailing slash", "llm.asm", Names.jobName("https://github.com/jon44ai-svg/llm.asm/"));
         eq("humanSize MB", "13.1 MB", Names.humanSize(13710000));
+        eq("humanDuration 0s", "0s", Names.humanDuration(0));
+        eq("humanDuration 45s", "45s", Names.humanDuration(45000));
+        eq("humanDuration 12m", "12m 05s", Names.humanDuration(725000));
+        eq("humanDuration 1h", "1h 03m 09s", Names.humanDuration(3789000));
+
+        System.out.println("== Live build step (R22) ==");
+        eq("status parse step", "Building",
+                BuildStep.parseStatus("job=x\nstep=Building\nupdated=123\nlog=x.log\n")
+                        .get("step"));
+        eq("infer phase 1", "Kotlin compile (phase 1/2)",
+                BuildStep.inferFromLogTail("--- Phase 1/2: Kotlin compile ---\n"
+                        + "some compiler output\n"));
+        eq("infer gradle kotlin task", "Compiling Kotlin (:app:compileUnstableDebugKotlin)",
+                BuildStep.inferFromLogTail("> Task :app:compileUnstableDebugKotlin\n"
+                        + "warning: something\n"));
+        eq("infer latest wins", "Dex + package (phase 2/2)",
+                BuildStep.inferFromLogTail("--- Phase 1/2: Kotlin compile ---\n"
+                        + "> Task :app:compileUnstableDebugKotlin\n"
+                        + "--- Phase 2/2: dex + package ---\n"));
+        eq("infer cached extraction", "Cached extraction (skipping unzip)",
+                BuildStep.inferFromLogTail(
+                        "zip unchanged: cached extraction, skipping unzip\n"));
+        eq("infer edroid_step marker", "Collecting APKs",
+                BuildStep.inferFromLogTail("EDROID_STEP: Collecting APKs\n"));
+        eq("infer none", "", BuildStep.inferFromLogTail("hello\nworld\n"));
 
         System.out.println("== Duplicate zip names (R21) ==");
         eq("canonical zip strips (5)", "grayjay-pitch-phone.zip",
@@ -155,6 +180,23 @@ public class TestMain {
         eq("history persisted", 2, reloaded.list().size());
         eq("history interrupted marked", 1, reloaded.markInterrupted());
         eq("history newest first", "job-2", reloaded.list().get(0).id);
+        BuildHistory.Entry live = reloaded.start("job-3", "grayjay-pitch-phone",
+                "b22a", "balanced");
+        eq("history start step", "Sent to Termux", live.currentStep);
+        eq("history running elapsed", 90000L,
+                live.elapsedMs(live.startedAt + 90000));
+        check("history update step",
+                reloaded.updateStep("job-3", "Kotlin compile (phase 1/2)",
+                        live.startedAt + 60000));
+        eq("history step persisted", "Kotlin compile (phase 1/2)",
+                new BuildHistory(histFile).find("job-3").currentStep);
+        reloaded.markInterrupted();
+        check("history revive interrupted",
+                reloaded.revive("job-3", "Dex + package (phase 2/2)",
+                        System.currentTimeMillis()));
+        check("history revived running", reloaded.find("job-3").isRunning());
+        BuildHistory.Entry liveDone = reloaded.finish("job-3", 0, "BUILD OK");
+        eq("history finish step", "Finished", liveDone.currentStep);
         check("compute env eco", BuildScripts.computeEnv("eco")
                 .contains("GRAYJAY_BUILD_PROFILE=eco"));
         check("compute env invalid->balanced", BuildScripts.computeEnv("turbo")
@@ -165,6 +207,13 @@ public class TestMain {
         check("zip script no rm -rf dir", !zipScript.contains("rm -rf \"$DIR\""));
         check("zip script preserves ffmpeg", zipScript.contains("preserved real ffmpeg-kit.aar"));
         check("zip script profile env", zipScript.contains("GRAYJAY_BUILD_PROFILE=max"));
+        check("zip script writes status file",
+                zipScript.contains("STATUS=\"$OUT/logs/$JOB.status\"")
+                && zipScript.contains("edroid_step()"));
+        check("zip script step markers",
+                zipScript.contains("edroid_step \"Hashing zip\"")
+                && zipScript.contains("edroid_step \"Building\"")
+                && zipScript.contains("edroid_step \"Finished\""));
 
         System.out.println("== DiffUtil + PatchStore (R20) ==");
         String diff = DiffUtil.unified("a\nb\nc\n", "a\nB\nc\nd\n", "old", "new");
