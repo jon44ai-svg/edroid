@@ -1,0 +1,1213 @@
+package com.jon.edroid.ui;
+
+import android.app.*;
+import android.content.*;
+import android.database.Cursor;
+import android.graphics.*;
+import android.net.Uri;
+import android.os.*;
+import android.provider.*;
+import android.view.*;
+import android.widget.*;
+import com.jon.edroid.json.Json;
+import com.jon.edroid.model.*;
+import com.jon.edroid.net.*;
+import com.jon.edroid.provider.ApkFileProvider;
+import com.jon.edroid.store.*;
+import com.jon.edroid.termux.*;
+import java.io.*;
+import java.text.SimpleDateFormat;
+import java.util.*;
+import java.util.concurrent.*;
+
+/** eDroid main screen: Library | F-Droid | GitHub | Build | Zips | Logs.
+ *  Programmatic UI, zero dependencies. All network/file work runs on a
+ *  single background executor; errors land in the status line + log. */
+public class MainActivity extends Activity {
+    static final String VERSION = "1.0.0";
+    static final String SELF_OWNER = "jon44ai-svg";
+    static final String SELF_REPO = "edroid";
+
+    private static final int REQ_IMPORT_APK = 1, REQ_IMPORT_ZIP = 2,
+            REQ_FOLDER = 3, REQ_TERMUX_PERM = 4, REQ_IMPORT_LOG = 5;
+
+    private com.jon.edroid.store.Settings settings;
+    private Library library;
+    private ZipStore zipStore;
+    private TermuxBridge termux;
+    private final ExecutorService exec = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+
+    private TextView statusView;
+    private ProgressBar progress;
+    private LinearLayout content;
+    private final List<Button> tabButtons = new ArrayList<Button>();
+    private String tab = "Library";
+
+    private Map<String, List<ApkEntry>> libraryGrouped = new LinkedHashMap<String, List<ApkEntry>>();
+    private List<ZipStore.ZipEntry> zips = new ArrayList<ZipStore.ZipEntry>();
+    private List<FdroidApp> catalog = new ArrayList<FdroidApp>();
+    private String fdroidQuery = "";
+    private List<Github.Repo> repos = new ArrayList<Github.Repo>();
+    private final Map<String, List<Github.Release>> releasesCache =
+            new HashMap<String, List<Github.Release>>();
+    private String expandedRepo = "";
+
+    // ---------- lifecycle ----------
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        LogStore.init(this);
+        settings = new com.jon.edroid.store.Settings(this);
+        library = new Library(this);
+        zipStore = new ZipStore(this);
+        termux = new TermuxBridge(this, new TermuxBridge.Callback() {
+            public void onResult(String jobId, int exitCode, String stdout,
+                                 String stderr, String error) {
+                String tail = tail(stdout, 1500) + (stderr == null || stderr.isEmpty()
+                        ? "" : "\nstderr: " + tail(stderr, 500));
+                log("termux", "job " + jobId + " exit=" + exitCode
+                        + (error == null || error.isEmpty() ? "" : " error=" + error)
+                        + "\n" + tail);
+                final String msg = exitCode == 0
+                        ? "Termux job finished OK: " + jobId
+                        : "Termux job " + jobId + " exit " + exitCode
+                          + (error == null || error.isEmpty() ? "" : " — " + error);
+                main.post(new Runnable() { public void run() {
+                    status(msg);
+                    Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                    if (tab.equals("Build") || tab.equals("Logs")) refresh();
+                }});
+            }
+        });
+        termux.register();
+        buildLayout();
+        log("app", "eDroid " + VERSION + " started; Termux "
+                + (termux.isInstalled() ? termux.version() : "not installed")
+                + ", RUN_COMMAND " + (termux.hasPermission() ? "granted" : "not granted"));
+        status("eDroid " + VERSION + " — loading…");
+        reloadAll(new Runnable() { public void run() {
+            status("Ready. Library: " + countLibrary() + " APKs, " + zips.size()
+                    + " zips, F-Droid catalog: " + catalog.size() + " apps.");
+            refresh();
+            checkSelfUpdate(false);
+        }});
+    }
+
+    @Override protected void onDestroy() {
+        termux.unregister();
+        exec.shutdownNow();
+        super.onDestroy();
+    }
+
+    private int countLibrary() {
+        int n = 0;
+        for (List<ApkEntry> l : libraryGrouped.values()) n += l.size();
+        return n;
+    }
+
+    private void reloadAll(final Runnable done) {
+        bg(new Task() { public void run() throws Exception {
+            libraryGrouped = library.grouped();
+            zips = zipStore.list();
+            FdroidRepo repo = new FdroidRepo(settings.fdroidRepo(), getFilesDir());
+            catalog = repo.loadCachedCatalog();
+        }}, done);
+    }
+
+    // ---------- layout helpers ----------
+
+    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    private void buildLayout() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF121212);
+
+        TextView title = tv("eDroid  v" + VERSION, 20, true, 0xFFA5D6A7);
+        title.setPadding(dp(12), dp(10), dp(12), 0);
+        root.addView(title);
+        statusView = tv("", 13, false, 0xFFCCCCCC);
+        statusView.setPadding(dp(12), dp(2), dp(12), dp(6));
+        root.addView(statusView);
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setVisibility(View.GONE);
+        root.addView(progress);
+
+        ScrollView scroll = new ScrollView(this);
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(10), dp(6), dp(10), dp(16));
+        scroll.addView(content);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setBackgroundColor(0xFF1B1B1B);
+        String[] names = {"Library", "F-Droid", "GitHub", "Build", "Zips", "Logs"};
+        for (final String name : names) {
+            Button b = new Button(this);
+            b.setText(name);
+            b.setTextSize(12);
+            b.setAllCaps(false);
+            b.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { tab = name; refresh(); }
+            });
+            tabButtons.add(b);
+            tabs.addView(b, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        root.addView(tabs);
+        setContentView(root);
+    }
+
+    private TextView tv(String text, int sp, boolean bold, int color) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    private Button btn(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(13);
+        b.setAllCaps(false);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private LinearLayout buttonRow(Button... buttons) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (Button b : buttons)
+            row.addView(b, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
+    }
+
+    private EditText input(String hint, String value, boolean multiline) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setTextSize(14);
+        e.setTextColor(0xFFFFFFFF);
+        e.setHintTextColor(0xFF888888);
+        if (multiline) { e.setMinLines(2); e.setGravity(Gravity.TOP); }
+        else e.setSingleLine(true);
+        return e;
+    }
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackgroundColor(0xFF1E1E1E);
+        c.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(4), 0, dp(4));
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    private void refresh() {
+        for (Button b : tabButtons)
+            b.setTextColor(b.getText().toString().equals(tab) ? 0xFFA5D6A7 : 0xFFAAAAAA);
+        content.removeAllViews();
+        if (tab.equals("Library")) buildLibraryScreen(content);
+        else if (tab.equals("F-Droid")) buildFdroidScreen(content);
+        else if (tab.equals("GitHub")) buildGithubScreen(content);
+        else if (tab.equals("Build")) buildBuildScreen(content);
+        else if (tab.equals("Zips")) buildZipsScreen(content);
+        else buildLogsScreen(content);
+    }
+
+    // ---------- async / status / log ----------
+
+    private interface Task { void run() throws Exception; }
+
+    private void bg(final Task task, final Runnable done) {
+        exec.execute(new Runnable() { public void run() {
+            try {
+                task.run();
+                if (done != null) main.post(done);
+            } catch (final Exception e) {
+                log("error", e.toString());
+                main.post(new Runnable() { public void run() {
+                    hideProgress();
+                    status("Error: " + e.getMessage());
+                    Toast.makeText(MainActivity.this, "Error: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                }});
+            }
+        }});
+    }
+
+    private void status(final String msg) {
+        main.post(new Runnable() { public void run() { statusView.setText(msg); } });
+    }
+
+    private void showProgress(final long done, final long total) {
+        main.post(new Runnable() { public void run() {
+            progress.setVisibility(View.VISIBLE);
+            if (total > 0) {
+                progress.setIndeterminate(false);
+                progress.setProgress((int) Math.min(100, done * 100 / total));
+            } else progress.setIndeterminate(true);
+        }});
+    }
+
+    private void hideProgress() {
+        main.post(new Runnable() { public void run() {
+            progress.setVisibility(View.GONE);
+            progress.setIndeterminate(false);
+        }});
+    }
+
+    private Http.Progress downloadProgress(final String label) {
+        return new Http.Progress() {
+            public void onProgress(long done, long total) {
+                showProgress(done, total);
+                status(label + " " + Names.humanSize(done)
+                        + (total > 0 ? " / " + Names.humanSize(total) : ""));
+            }
+        };
+    }
+
+    private void log(String tag, String msg) {
+        if (LogStore.get() != null) LogStore.get().log(tag, msg);
+    }
+
+    private static String tail(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : "…" + s.substring(s.length() - max);
+    }
+
+    private static String date(long ms) {
+        return ms <= 0 ? "" : new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(ms));
+    }
+
+    private void confirm(String title, String msg, final Runnable yes) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(msg)
+                .setPositiveButton("Yes", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { yes.run(); }
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void showText(String title, String text) {
+        TextView t = tv(text, 12, false, 0xFFEEEEEE);
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setPadding(dp(12), dp(8), dp(12), dp(8));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(t);
+        new AlertDialog.Builder(this).setTitle(title).setView(sv)
+                .setPositiveButton("Close", null).show();
+    }
+
+    // ---------- Library tab ----------
+
+    private void buildLibraryScreen(LinearLayout root) {
+        root.addView(buttonRow(
+                btn("Import APK", new View.OnClickListener() {
+                    public void onClick(View v) { pickFile(REQ_IMPORT_APK,
+                            new String[]{"application/vnd.android.package-archive", "*/*"}); }
+                }),
+                btn("Import built APKs", new View.OnClickListener() {
+                    public void onClick(View v) { importBuiltApks(); }
+                }),
+                btn("Check updates", new View.OnClickListener() {
+                    public void onClick(View v) { checkUpdates(); }
+                })));
+        if (libraryGrouped.isEmpty()) {
+            root.addView(tv("\nLibrary is empty.\n\nDownload from F-Droid or GitHub, "
+                    + "import an APK, or compile one in Termux (Build tab) and import it here.",
+                    14, false, 0xFFAAAAAA));
+            return;
+        }
+        for (Map.Entry<String, List<ApkEntry>> en : libraryGrouped.entrySet()) {
+            String pkg = en.getKey();
+            List<ApkEntry> versions = en.getValue();
+            ApkEntry newest = versions.get(0);
+            long installed = library.installedVersionCode(pkg);
+            FdroidApp fd = findInCatalog(pkg);
+            long fdLatest = fd != null && fd.latest() != null ? fd.latest().versionCode : -1;
+            boolean update = fdLatest > Math.max(installed, newest.versionCode);
+
+            LinearLayout c = card();
+            c.addView(tv(newest.label + (update ? "   ⬆ UPDATE" : ""), 16, true,
+                    update ? 0xFFFFCC80 : 0xFFFFFFFF));
+            StringBuilder info = new StringBuilder(pkg);
+            info.append("\ninstalled: ").append(installed < 0 ? "no"
+                    : library.installedVersionName(pkg) + " (" + installed + ")");
+            info.append("   library newest: ").append(newest.versionName)
+                    .append(" (").append(newest.versionCode).append(")");
+            if (fd != null && fd.latest() != null)
+                info.append("\nF-Droid latest: ").append(fd.latest().versionName)
+                        .append(" (").append(fd.latest().versionCode).append(")");
+            c.addView(tv(info.toString(), 12, false, 0xFFAAAAAA));
+            for (final ApkEntry e : versions) {
+                c.addView(tv("• " + e.versionName + " (" + e.versionCode + ")  "
+                        + Names.humanSize(e.size) + "  " + date(e.addedAt)
+                        + "\n  " + e.source + "  sha " + Names.shortSha(e.sha256)
+                        + (e.signerSha256.isEmpty() ? "" : "  signer " + Names.shortSha(e.signerSha256)),
+                        12, false, 0xFFDDDDDD));
+                c.addView(buttonRow(
+                        btn("Install", new View.OnClickListener() {
+                            public void onClick(View v) { install(e); }
+                        }),
+                        btn("Copy to Downloads", new View.OnClickListener() {
+                            public void onClick(View v) { copyToDownloads(e.file, "apks",
+                                    "application/vnd.android.package-archive"); }
+                        }),
+                        btn("Delete", new View.OnClickListener() {
+                            public void onClick(View v) {
+                                confirm("Delete " + e.fileName + "?", "This removes it from the library.",
+                                        new Runnable() { public void run() {
+                                            bg(new Task() { public void run() {
+                                                library.delete(e);
+                                                log("library", "deleted " + e.fileName);
+                                                libraryGrouped = library.grouped();
+                                            }}, new Runnable() { public void run() { refresh(); } });
+                                        }});
+                            }
+                        })));
+            }
+            root.addView(c);
+        }
+    }
+
+    private FdroidApp findInCatalog(String pkg) {
+        for (FdroidApp a : catalog) if (a.pkg.equals(pkg)) return a;
+        return null;
+    }
+
+    private void install(ApkEntry e) {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            status("Allow eDroid to install apps, then tap Install again.");
+            log("install", "unknown-sources permission not yet granted");
+            Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+            return;
+        }
+        Uri uri = ApkFileProvider.uriFor("apks", e.fileName);
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(uri, "application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        log("install", "installing " + e.fileName + " (" + e.pkg + " " + e.versionName + ")");
+        startActivity(i);
+    }
+
+    private void copyToDownloads(final File f, final String subdir, final String mime) {
+        bg(new Task() { public void run() throws Exception {
+            Downloads.copyIn(MainActivity.this, f, subdir, mime);
+            log("copy", f.getName() + " -> Downloads/ApkManager/" + subdir);
+        }}, new Runnable() { public void run() {
+            status("Copied " + f.getName() + " to Downloads/ApkManager/" + subdir);
+        }});
+    }
+
+    private void checkUpdates() {
+        status("Checking updates…");
+        bg(new Task() { public void run() throws Exception {
+            StringBuilder report = new StringBuilder();
+            GithubClient gh = new GithubClient();
+            Set<String> ghChecked = new HashSet<String>();
+            for (Map.Entry<String, List<ApkEntry>> en : libraryGrouped.entrySet()) {
+                ApkEntry newest = en.getValue().get(0);
+                long installed = library.installedVersionCode(en.getKey());
+                FdroidApp fd = findInCatalog(en.getKey());
+                if (fd != null && fd.latest() != null
+                        && fd.latest().versionCode > Math.max(installed, newest.versionCode))
+                    report.append("⬆ ").append(newest.label).append(": F-Droid ")
+                            .append(fd.latest().versionName).append(" available\n");
+                // GitHub-sourced entries: source = "GitHub owner/repo tag"
+                if (newest.source.startsWith("GitHub ")) {
+                    String[] parts = newest.source.split(" ");
+                    if (parts.length >= 2 && ghChecked.add(parts[1])) {
+                        String[] or = parts[1].split("/");
+                        if (or.length == 2) {
+                            Github.Release rel = gh.latestRelease(or[0], or[1]);
+                            if (rel != null && VersionCmp.isNewer(rel.tag, newest.versionName))
+                                report.append("⬆ ").append(parts[1]).append(": release ")
+                                        .append(rel.tag).append(" (library has ")
+                                        .append(newest.versionName).append(")\n");
+                        }
+                    }
+                }
+            }
+            Github.Release self = gh.latestRelease(SELF_OWNER, SELF_REPO);
+            if (self != null && VersionCmp.isNewer(self.tag, VERSION))
+                report.append("⬆ eDroid itself: ").append(self.tag)
+                        .append(" (GitHub tab -> Check self-update)\n");
+            final String text = report.length() == 0
+                    ? "Everything is up to date (checked F-Droid catalog"
+                      + (catalog.isEmpty() ? " — not synced yet!" : " of " + catalog.size() + " apps")
+                      + ", GitHub-sourced entries, and eDroid itself)."
+                    : report.toString();
+            log("updates", text.replace('\n', ' '));
+            main.post(new Runnable() { public void run() {
+                status("Update check done.");
+                showText("Updates", text);
+            }});
+        }}, null);
+    }
+
+    // ---------- F-Droid tab ----------
+
+    private void buildFdroidScreen(LinearLayout root) {
+        final EditText repoInput = input("F-Droid repo URL", settings.fdroidRepo(), false);
+        root.addView(repoInput);
+        Map<String, Object> meta = new FdroidRepo(settings.fdroidRepo(), getFilesDir()).cachedMeta();
+        String metaText = catalog.isEmpty()
+                ? "Catalog not synced yet. First sync downloads the repo index "
+                  + "(~79 MB raw, much less gzipped) and caches it on-device."
+                : "Catalog: " + catalog.size() + " apps, synced "
+                  + date(Json.asLong(meta.get("syncedAt"))) + " from " + Json.asString(meta.get("repo"));
+        root.addView(tv(metaText, 12, false, 0xFFAAAAAA));
+        root.addView(buttonRow(btn("Sync index", new View.OnClickListener() {
+            public void onClick(View v) {
+                settings.setFdroidRepo(FdroidRepo.trimSlash(repoInput.getText().toString()));
+                syncFdroid();
+            }
+        })));
+        final EditText searchInput = input("Search name / package / summary", fdroidQuery, false);
+        root.addView(searchInput);
+        root.addView(buttonRow(btn("Search", new View.OnClickListener() {
+            public void onClick(View v) {
+                fdroidQuery = searchInput.getText().toString();
+                refresh();
+            }
+        })));
+        if (catalog.isEmpty()) return;
+        List<FdroidApp> results;
+        if (fdroidQuery.trim().isEmpty()) {
+            results = new ArrayList<FdroidApp>(catalog);
+            Collections.sort(results, new Comparator<FdroidApp>() {
+                public int compare(FdroidApp a, FdroidApp b) {
+                    return Long.compare(b.lastUpdated, a.lastUpdated);
+                }
+            });
+            results = results.subList(0, Math.min(50, results.size()));
+            root.addView(tv("Recently updated (search to find more):", 13, true, 0xFFA5D6A7));
+        } else {
+            results = FdroidRepo.search(catalog, fdroidQuery, 100);
+            root.addView(tv(results.size() + " result(s) for \"" + fdroidQuery + "\"",
+                    13, true, 0xFFA5D6A7));
+        }
+        for (final FdroidApp app : results) {
+            final FdroidApp.Version latest = app.latest();
+            long installed = library.installedVersionCode(app.pkg);
+            LinearLayout c = card();
+            c.addView(tv(app.name, 16, true, 0xFFFFFFFF));
+            StringBuilder info = new StringBuilder(app.pkg);
+            if (!app.summary.isEmpty()) info.append("\n").append(app.summary);
+            if (latest != null)
+                info.append("\nlatest: ").append(latest.versionName)
+                        .append(" (").append(latest.versionCode).append(")  ")
+                        .append(Names.humanSize(latest.size));
+            info.append(installed < 0 ? "   not installed"
+                    : "   installed " + library.installedVersionName(app.pkg)
+                      + (latest != null && latest.versionCode > installed ? "  ⬆ UPDATE" : "  ✓"));
+            if (!app.license.isEmpty()) info.append("\n").append(app.license);
+            if (!app.categories.isEmpty()) info.append("  ·  ").append(app.categories);
+            c.addView(tv(info.toString(), 12, false, 0xFFAAAAAA));
+            List<Button> buttons = new ArrayList<Button>();
+            if (latest != null) buttons.add(btn("Download", new View.OnClickListener() {
+                public void onClick(View v) { downloadFdroid(app, latest); }
+            }));
+            buttons.add(btn("Versions (" + app.versions.size() + ")", new View.OnClickListener() {
+                public void onClick(View v) { showFdroidVersions(app); }
+            }));
+            if (app.sourceCode.startsWith("http")) buttons.add(btn("Build source",
+                    new View.OnClickListener() {
+                        public void onClick(View v) {
+                            runTermuxJob(Names.jobName(app.sourceCode),
+                                    BuildScripts.gitBuild(app.sourceCode, settings.gradleTask()));
+                        }
+                    }));
+            c.addView(buttonRow(buttons.toArray(new Button[0])));
+            root.addView(c);
+        }
+    }
+
+    private void syncFdroid() {
+        status("Checking F-Droid repo…");
+        final FdroidRepo repo = new FdroidRepo(settings.fdroidRepo(), getFilesDir());
+        bg(new Task() { public void run() throws Exception {
+            final FdroidRepo.Entry entry = repo.fetchEntry();
+            Map<String, Object> meta = repo.cachedMeta();
+            if (!catalog.isEmpty()
+                    && Json.asLong(meta.get("timestamp")) == entry.timestamp
+                    && settings.fdroidRepo().equals(Json.asString(meta.get("repo")))) {
+                log("fdroid", "index unchanged (timestamp " + entry.timestamp + ")");
+                main.post(new Runnable() { public void run() {
+                    status("F-Droid index already up to date (" + catalog.size() + " apps).");
+                }});
+                return;
+            }
+            main.post(new Runnable() { public void run() {
+                confirm("Download F-Droid index?",
+                        entry.numPackages + " packages, index " + Names.humanSize(entry.indexSize)
+                                + " raw (gzipped in transit, sha256-verified, cached on-device).",
+                        new Runnable() { public void run() {
+                            bg(new Task() { public void run() throws Exception {
+                                List<FdroidApp> apps = repo.sync(entry,
+                                        downloadProgress("Downloading F-Droid index…"));
+                                catalog = apps;
+                                log("fdroid", "synced " + apps.size() + " apps from " + repo.baseUrl);
+                            }}, new Runnable() { public void run() {
+                                hideProgress();
+                                status("F-Droid synced: " + catalog.size() + " apps.");
+                                refresh();
+                            }});
+                        }});
+            }});
+        }}, null);
+    }
+
+    private void showFdroidVersions(final FdroidApp app) {
+        final String[] items = new String[app.versions.size()];
+        for (int i = 0; i < items.length; i++) {
+            FdroidApp.Version v = app.versions.get(i);
+            items[i] = v.versionName + " (" + v.versionCode + ")  "
+                    + Names.humanSize(v.size) + "  " + date(v.added);
+        }
+        new AlertDialog.Builder(this).setTitle(app.name + " — versions")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        downloadFdroid(app, app.versions.get(which));
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void downloadFdroid(final FdroidApp app, final FdroidApp.Version v) {
+        final FdroidRepo repo = new FdroidRepo(settings.fdroidRepo(), getFilesDir());
+        status("Downloading " + app.name + " " + v.versionName + "…");
+        bg(new Task() { public void run() throws Exception {
+            File tmp = new File(getCacheDir(), "fdroid-download.apk");
+            Http.download(repo.apkUrl(v), tmp, v.sha256,
+                    downloadProgress("Downloading " + app.name + "…"));
+            final ApkEntry e = library.importFile(tmp,
+                    "F-Droid " + v.versionName, v.sha256);
+            tmp.delete();
+            log("fdroid", "downloaded " + e.fileName + " sha256 verified");
+            libraryGrouped = library.grouped();
+            main.post(new Runnable() { public void run() {
+                hideProgress();
+                status("In library: " + e.fileName);
+                confirm("Install " + e.label + " " + e.versionName + "?",
+                        "Downloaded from F-Droid, sha256 verified against the index.",
+                        new Runnable() { public void run() { install(e); } });
+            }});
+        }}, null);
+    }
+
+    // ---------- GitHub tab ----------
+
+    private void buildGithubScreen(LinearLayout root) {
+        LinearLayout self = card();
+        self.addView(tv("eDroid self-update", 16, true, 0xFFFFFFFF));
+        self.addView(tv("Installed: v" + VERSION + "  ·  source: github.com/"
+                + SELF_OWNER + "/" + SELF_REPO + " releases", 12, false, 0xFFAAAAAA));
+        self.addView(buttonRow(btn("Check self-update", new View.OnClickListener() {
+            public void onClick(View v) { checkSelfUpdate(true); }
+        })));
+        root.addView(self);
+
+        final EditText userInput = input("GitHub username", settings.githubUser(), false);
+        root.addView(userInput);
+        root.addView(buttonRow(btn("Load repos", new View.OnClickListener() {
+            public void onClick(View v) {
+                settings.setGithubUser(userInput.getText().toString().trim());
+                loadRepos();
+            }
+        })));
+        for (final Github.Repo repo : repos) {
+            LinearLayout c = card();
+            c.addView(tv(repo.fullName + (repo.fork ? "  (fork)" : ""), 16, true, 0xFFFFFFFF));
+            StringBuilder info = new StringBuilder();
+            if (!repo.description.isEmpty()) info.append(repo.description).append("\n");
+            if (!repo.language.isEmpty()) info.append(repo.language).append("  ·  ");
+            info.append("pushed ").append(repo.pushedAt.length() >= 10
+                    ? repo.pushedAt.substring(0, 10) : repo.pushedAt);
+            c.addView(tv(info.toString(), 12, false, 0xFFAAAAAA));
+            c.addView(buttonRow(
+                    btn(expandedRepo.equals(repo.fullName) ? "Hide releases" : "Releases",
+                            new View.OnClickListener() {
+                                public void onClick(View v) { toggleReleases(repo); }
+                            }),
+                    btn("Compile in Termux", new View.OnClickListener() {
+                        public void onClick(View v) {
+                            runTermuxJob(repo.name, BuildScripts.gitBuild(
+                                    repo.cloneUrl, settings.gradleTask()));
+                        }
+                    })));
+            if (expandedRepo.equals(repo.fullName)) {
+                List<Github.Release> rels = releasesCache.get(repo.fullName);
+                if (rels == null) c.addView(tv("loading releases…", 12, false, 0xFFAAAAAA));
+                else if (rels.isEmpty()) c.addView(tv("no releases", 12, false, 0xFFAAAAAA));
+                else for (final Github.Release rel : rels) {
+                    c.addView(tv("🏷 " + rel.tag + (rel.prerelease ? " (pre)" : "") + "  "
+                            + (rel.publishedAt.length() >= 10
+                               ? rel.publishedAt.substring(0, 10) : rel.publishedAt),
+                            13, true, 0xFFA5D6A7));
+                    if (rel.assets.isEmpty())
+                        c.addView(tv("   (no assets)", 12, false, 0xFFAAAAAA));
+                    for (final Github.Asset a : rel.assets) {
+                        if (!a.isApk() && !a.isZip()) {
+                            c.addView(tv("   " + a.name + "  " + Names.humanSize(a.size),
+                                    12, false, 0xFF888888));
+                            continue;
+                        }
+                        c.addView(buttonRow(btn("⬇ " + a.name + "  " + Names.humanSize(a.size),
+                                new View.OnClickListener() {
+                                    public void onClick(View v) {
+                                        downloadGithubAsset(repo, rel, a);
+                                    }
+                                })));
+                    }
+                }
+            }
+            root.addView(c);
+        }
+    }
+
+    private void loadRepos() {
+        status("Loading GitHub repos for " + settings.githubUser() + "…");
+        bg(new Task() { public void run() throws Exception {
+            repos = new GithubClient().listRepos(settings.githubUser());
+            log("github", "loaded " + repos.size() + " repos for " + settings.githubUser());
+        }}, new Runnable() { public void run() {
+            status(repos.size() + " repos for " + settings.githubUser());
+            refresh();
+        }});
+    }
+
+    private void toggleReleases(final Github.Repo repo) {
+        if (expandedRepo.equals(repo.fullName)) { expandedRepo = ""; refresh(); return; }
+        expandedRepo = repo.fullName;
+        refresh();
+        if (releasesCache.containsKey(repo.fullName)) return;
+        bg(new Task() { public void run() throws Exception {
+            String[] or = repo.fullName.split("/");
+            releasesCache.put(repo.fullName,
+                    new GithubClient().listReleases(or[0], or[1]));
+        }}, new Runnable() { public void run() { if (tab.equals("GitHub")) refresh(); }});
+    }
+
+    private void downloadGithubAsset(final Github.Repo repo, final Github.Release rel,
+                                     final Github.Asset a) {
+        status("Downloading " + a.name + "…");
+        bg(new Task() { public void run() throws Exception {
+            File tmp = new File(getCacheDir(), Names.sanitize(a.name));
+            Http.download(a.downloadUrl, tmp, "", downloadProgress("Downloading " + a.name + "…"));
+            final String doneMsg;
+            if (a.isApk()) {
+                ApkEntry e = library.importFile(tmp,
+                        "GitHub " + repo.fullName + " " + rel.tag, "");
+                libraryGrouped = library.grouped();
+                doneMsg = "In library: " + e.fileName;
+                log("github", "downloaded " + a.name + " -> " + e.fileName);
+            } else {
+                InputStream in = new BufferedInputStream(new FileInputStream(tmp), 65536);
+                try { zipStore.importZip(in, a.name); } finally { in.close(); }
+                zips = zipStore.list();
+                doneMsg = "In Zips: " + a.name;
+                log("github", "downloaded zip " + a.name);
+            }
+            tmp.delete();
+            main.post(new Runnable() { public void run() {
+                hideProgress();
+                status(doneMsg);
+                Toast.makeText(MainActivity.this, doneMsg, Toast.LENGTH_LONG).show();
+            }});
+        }}, null);
+    }
+
+    private void checkSelfUpdate(final boolean interactive) {
+        bg(new Task() { public void run() throws Exception {
+            final Github.Release rel = new GithubClient().latestRelease(SELF_OWNER, SELF_REPO);
+            main.post(new Runnable() { public void run() {
+                if (rel == null) {
+                    String msg = "No eDroid release yet at github.com/" + SELF_OWNER + "/"
+                            + SELF_REPO + " (create the repo + v" + VERSION + " release).";
+                    log("update", msg);
+                    if (interactive) showText("Self-update", msg);
+                    return;
+                }
+                if (!VersionCmp.isNewer(rel.tag, VERSION)) {
+                    log("update", "eDroid up to date (latest " + rel.tag + ")");
+                    if (interactive) showText("Self-update",
+                            "eDroid v" + VERSION + " is up to date (latest release " + rel.tag + ").");
+                    return;
+                }
+                Github.Asset apk = null;
+                for (Github.Asset a : rel.assets) if (a.isApk()) { apk = a; break; }
+                final Github.Asset asset = apk;
+                log("update", "eDroid " + rel.tag + " available");
+                status("⬆ eDroid " + rel.tag + " available (GitHub tab).");
+                if (asset == null) {
+                    if (interactive) showText("Self-update", "Release " + rel.tag
+                            + " has no APK asset.");
+                    return;
+                }
+                confirm("Update eDroid to " + rel.tag + "?",
+                        "Downloads " + asset.name + " (" + Names.humanSize(asset.size)
+                                + ") from GitHub into the library, then offers install.",
+                        new Runnable() { public void run() {
+                            Github.Repo self = new Github.Repo();
+                            self.fullName = SELF_OWNER + "/" + SELF_REPO;
+                            self.name = SELF_REPO;
+                            downloadGithubAsset(self, rel, asset);
+                        }});
+            }});
+        }}, null);
+    }
+
+    // ---------- Build tab ----------
+
+    private void runTermuxJob(String label, String script) {
+        status("Sent to Termux: " + label + " (watch the Termux session)");
+        termux.run(label, script);
+    }
+
+    private void buildBuildScreen(LinearLayout root) {
+        LinearLayout st = card();
+        st.addView(tv("Termux connection", 16, true, 0xFFFFFFFF));
+        st.addView(tv("Termux: " + (termux.isInstalled() ? "installed " + termux.version() : "NOT installed")
+                + "\nRUN_COMMAND permission: " + (termux.hasPermission() ? "granted ✓" : "not granted")
+                + "\nAlso required in Termux: allow-external-apps=true in ~/.termux/termux.properties",
+                12, false, 0xFFAAAAAA));
+        st.addView(buttonRow(
+                btn("Grant permission", new View.OnClickListener() {
+                    public void onClick(View v) { termux.requestPermission(REQ_TERMUX_PERM); }
+                }),
+                btn("Open Termux", new View.OnClickListener() {
+                    public void onClick(View v) { termux.openTermux(); }
+                }),
+                btn("Setup check", new View.OnClickListener() {
+                    public void onClick(View v) {
+                        runTermuxJob("setup-check", BuildScripts.setupCheck());
+                    }
+                })));
+        root.addView(st);
+
+        LinearLayout git = card();
+        git.addView(tv("Compile a git repo", 16, true, 0xFFFFFFFF));
+        git.addView(tv("Clone-or-pull into ~/edroid-builds/<repo>, build with phone memory "
+                + "caps (1 worker, 2 GB Gradle heap), APKs collected to "
+                + "Downloads/ApkManager/apks, full log in Downloads/ApkManager/logs.",
+                12, false, 0xFFAAAAAA));
+        final EditText urlInput = input("https://github.com/jon44ai-svg/<repo>.git", "", false);
+        git.addView(urlInput);
+        final EditText taskInput = input("Gradle task", settings.gradleTask(), false);
+        git.addView(taskInput);
+        git.addView(buttonRow(btn("Clone & build in Termux", new View.OnClickListener() {
+            public void onClick(View v) {
+                String url = urlInput.getText().toString().trim();
+                if (url.isEmpty()) { status("Enter a git URL first."); return; }
+                settings.setGradleTask(taskInput.getText().toString().trim());
+                runTermuxJob(Names.jobName(url),
+                        BuildScripts.gitBuild(url, settings.gradleTask()));
+            }
+        })));
+        root.addView(git);
+
+        LinearLayout zip = card();
+        zip.addView(tv("Compile a zip", 16, true, 0xFFFFFFFF));
+        if (zips.isEmpty())
+            zip.addView(tv("No zips yet — import one in the Zips tab.", 12, false, 0xFFAAAAAA));
+        for (final ZipStore.ZipEntry z : zips) {
+            zip.addView(buttonRow(btn("Unzip & build: " + z.name,
+                    new View.OnClickListener() {
+                        public void onClick(View v) { buildZip(z); }
+                    })));
+        }
+        root.addView(zip);
+
+        LinearLayout custom = card();
+        custom.addView(tv("Custom Termux command", 16, true, 0xFFFFFFFF));
+        final EditText cmdInput = input("e.g. cd ~/edroid-builds/edroid && ./build-on-phone.sh", "", true);
+        custom.addView(cmdInput);
+        custom.addView(buttonRow(btn("Run in Termux", new View.OnClickListener() {
+            public void onClick(View v) {
+                String cmd = cmdInput.getText().toString().trim();
+                if (cmd.isEmpty()) { status("Enter a command first."); return; }
+                runTermuxJob("custom", BuildScripts.custom(cmd));
+            }
+        })));
+        root.addView(custom);
+
+        LinearLayout out = card();
+        out.addView(tv("Build output", 16, true, 0xFFFFFFFF));
+        out.addView(tv("Built APKs land in Downloads/ApkManager/apks. Grant eDroid that "
+                + "folder once (pick Downloads/ApkManager) and import them into the library. "
+                + (settings.buildFolderUri().isEmpty() ? "Folder not granted yet." : "Folder granted ✓"),
+                12, false, 0xFFAAAAAA));
+        out.addView(buttonRow(
+                btn("Grant output folder", new View.OnClickListener() {
+                    public void onClick(View v) {
+                        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                        startActivityForResult(i, REQ_FOLDER);
+                    }
+                }),
+                btn("Import built APKs", new View.OnClickListener() {
+                    public void onClick(View v) { importBuiltApks(); }
+                })));
+        root.addView(out);
+    }
+
+    private void buildZip(final ZipStore.ZipEntry z) {
+        status("Copying " + z.name + " to Downloads for Termux…");
+        bg(new Task() { public void run() throws Exception {
+            // unique name so MediaStore never renames it behind our back
+            String unique = "edroid-" + System.currentTimeMillis() + "-" + z.name;
+            File staged = new File(getCacheDir(), unique);
+            InputStream in = new BufferedInputStream(new FileInputStream(z.file), 65536);
+            try {
+                OutputStream out = new BufferedOutputStream(new FileOutputStream(staged), 65536);
+                try {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+                } finally { out.close(); }
+            } finally { in.close(); }
+            Downloads.copyIn(MainActivity.this, staged, "zips", "application/zip");
+            staged.delete();
+            log("build", "staged zip " + unique + " for Termux build of " + z.name);
+            final String script = BuildScripts.zipBuild(unique, Names.jobName(z.name),
+                    settings.gradleTask());
+            main.post(new Runnable() { public void run() {
+                runTermuxJob(Names.jobName(z.name), script);
+            }});
+        }}, null);
+    }
+
+    // ---------- Zips tab ----------
+
+    private void buildZipsScreen(LinearLayout root) {
+        root.addView(buttonRow(btn("Import zip (e.g. from Downloads)", new View.OnClickListener() {
+            public void onClick(View v) {
+                pickFile(REQ_IMPORT_ZIP, new String[]{"application/zip", "*/*"});
+            }
+        })));
+        if (zips.isEmpty()) {
+            root.addView(tv("\nNo zips yet.\n\nImport a zip Quill sent you (it lands in "
+                    + "Downloads), or download a .zip asset from GitHub releases. "
+                    + "From here: copy to Downloads, inspect contents, unzip & build in Termux.",
+                    14, false, 0xFFAAAAAA));
+            return;
+        }
+        for (final ZipStore.ZipEntry z : zips) {
+            LinearLayout c = card();
+            c.addView(tv(z.name, 16, true, 0xFFFFFFFF));
+            c.addView(tv(Names.humanSize(z.size) + "  ·  " + date(z.addedAt)
+                    + "  ·  sha " + Names.shortSha(z.sha256), 12, false, 0xFFAAAAAA));
+            c.addView(buttonRow(
+                    btn("Copy to Downloads", new View.OnClickListener() {
+                        public void onClick(View v) {
+                            copyToDownloads(z.file, "zips", "application/zip");
+                        }
+                    }),
+                    btn("Contents", new View.OnClickListener() {
+                        public void onClick(View v) {
+                            bg(new Task() { public void run() throws Exception {
+                                final List<String> lines = zipStore.contents(z.file, 200);
+                                main.post(new Runnable() { public void run() {
+                                    StringBuilder sb = new StringBuilder();
+                                    for (String l : lines) sb.append(l).append('\n');
+                                    showText(z.name, sb.toString());
+                                }});
+                            }}, null);
+                        }
+                    })));
+            c.addView(buttonRow(
+                    btn("Unzip & build in Termux", new View.OnClickListener() {
+                        public void onClick(View v) { buildZip(z); }
+                    }),
+                    btn("Delete", new View.OnClickListener() {
+                        public void onClick(View v) {
+                            confirm("Delete " + z.name + "?", "Removes it from eDroid's zip store.",
+                                    new Runnable() { public void run() {
+                                        bg(new Task() { public void run() {
+                                            zipStore.delete(z);
+                                            log("zips", "deleted " + z.name);
+                                            zips = zipStore.list();
+                                        }}, new Runnable() { public void run() { refresh(); } });
+                                    }});
+                        }
+                    })));
+            root.addView(c);
+        }
+    }
+
+    // ---------- Logs tab ----------
+
+    private void buildLogsScreen(LinearLayout root) {
+        root.addView(buttonRow(
+                btn("Refresh", new View.OnClickListener() {
+                    public void onClick(View v) { refresh(); }
+                }),
+                btn("Copy to Downloads", new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (LogStore.get() != null)
+                            copyToDownloads(LogStore.get().file(), "logs", "text/plain");
+                    }
+                }),
+                btn("Share", new View.OnClickListener() {
+                    public void onClick(View v) {
+                        Intent i = new Intent(Intent.ACTION_SEND);
+                        i.setType("text/plain");
+                        i.putExtra(Intent.EXTRA_SUBJECT, "eDroid log");
+                        i.putExtra(Intent.EXTRA_TEXT,
+                                LogStore.get() == null ? "" : LogStore.get().tail(32768));
+                        startActivity(Intent.createChooser(i, "Share eDroid log"));
+                    }
+                }),
+                btn("Clear", new View.OnClickListener() {
+                    public void onClick(View v) {
+                        confirm("Clear app log?", "Build logs in Downloads/ApkManager/logs are kept.",
+                                new Runnable() { public void run() {
+                                    if (LogStore.get() != null) LogStore.get().clear();
+                                    refresh();
+                                }});
+                    }
+                })));
+        root.addView(buttonRow(
+                btn("View a build log (pick file)", new View.OnClickListener() {
+                    public void onClick(View v) {
+                        pickFile(REQ_IMPORT_LOG, new String[]{"text/plain", "*/*"});
+                    }
+                }),
+                btn("Build logs in output folder", new View.OnClickListener() {
+                    public void onClick(View v) { listBuildLogs(); }
+                })));
+        root.addView(tv("App log (newest at bottom; Termux build logs are in "
+                + "Downloads/ApkManager/logs):", 12, false, 0xFFAAAAAA));
+        LinearLayout c = card();
+        TextView logView = tv(LogStore.get() == null ? "" : LogStore.get().tail(65536),
+                11, false, 0xFFDDDDDD);
+        logView.setTypeface(Typeface.MONOSPACE);
+        c.addView(logView);
+        root.addView(c);
+    }
+
+    // ---------- SAF pickers / folder grant ----------
+
+    private void pickFile(int requestCode, String[] mimeTypes) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
+        startActivityForResult(i, requestCode);
+    }
+
+    private String displayName(Uri uri) {
+        Cursor c = getContentResolver().query(uri, null, null, null, null);
+        if (c != null) {
+            try {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && c.moveToFirst()) return c.getString(idx);
+            } finally { c.close(); }
+        }
+        String seg = uri.getLastPathSegment();
+        return seg == null ? "file" : seg;
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        if (requestCode == REQ_IMPORT_APK) {
+            status("Importing APK…");
+            bg(new Task() { public void run() throws Exception {
+                InputStream in = getContentResolver().openInputStream(uri);
+                if (in == null) throw new IOException("cannot open picked file");
+                try {
+                    ApkEntry e = library.importApk(in, "Import " + displayName(uri), "");
+                    log("library", "imported " + e.fileName);
+                } finally { in.close(); }
+                libraryGrouped = library.grouped();
+            }}, new Runnable() { public void run() {
+                status("APK imported into library.");
+                refresh();
+            }});
+        } else if (requestCode == REQ_IMPORT_ZIP) {
+            status("Importing zip…");
+            bg(new Task() { public void run() throws Exception {
+                InputStream in = getContentResolver().openInputStream(uri);
+                if (in == null) throw new IOException("cannot open picked file");
+                try {
+                    ZipStore.ZipEntry z = zipStore.importZip(in, displayName(uri));
+                    log("zips", "imported " + z.name + " (" + Names.humanSize(z.size) + ")");
+                } finally { in.close(); }
+                zips = zipStore.list();
+            }}, new Runnable() { public void run() {
+                status("Zip imported.");
+                refresh();
+            }});
+        } else if (requestCode == REQ_IMPORT_LOG) {
+            bg(new Task() { public void run() throws Exception {
+                InputStream in = getContentResolver().openInputStream(uri);
+                if (in == null) throw new IOException("cannot open picked file");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                try {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) >= 0 && out.size() < 131072) out.write(buf, 0, n);
+                } finally { in.close(); }
+                final String text = out.toString("UTF-8");
+                final String name = displayName(uri);
+                main.post(new Runnable() { public void run() {
+                    showText(name, tail(text, 60000));
+                }});
+            }}, null);
+        } else if (requestCode == REQ_FOLDER) {
+            try {
+                getContentResolver().takePersistableUriPermission(uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception e) { log("folder", "persist grant failed: " + e); }
+            settings.setBuildFolderUri(uri.toString());
+            log("folder", "build output folder granted: " + uri);
+            status("Output folder granted. Importing built APKs…");
+            importBuiltApks();
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_TERMUX_PERM) {
+            boolean ok = grantResults.length > 0
+                    && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            log("termux", "RUN_COMMAND permission " + (ok ? "granted" : "denied"));
+            status(ok ? "Termux RUN_COMMAND granted ✓"
+                    : "Denied — grant it in Settings > Apps > eDroid > Permissions > Additional");
+            refresh();
+        }
+    }
+
+    /** Children of a SAF tree directory: list of [docId, name, mime]. */
+    private List<String[]> treeChildren(Uri tree, String parentDocId) {
+        List<String[]> out = new ArrayList<String[]>();
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId);
+        Cursor c = getContentResolver().query(children, new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null);
+        if (c == null) return out;
+        try {
+            while (c.moveToNext())
+                out.add(new String[]{c.getString(0), c.getString(1), c.getString(2)});
+        } finally { c.close(); }
+        return out;
+    }
+
+    private void importBuiltApks() {
+        final String treeStr = settings.buildFolderUri();
+        if (treeStr.isEmpty()) {
+            status("Grant the Downloads/ApkManager folder first (Build tab).");
+            tab = "Build";
+            refresh();
+            return;
+        }
+        status("Importing built APKs from output folder…");
+        bg(new Task() { public void run() throws Exception {
+            Uri tree = Uri.parse(treeStr);
+            String rootId = DocumentsContract.getTreeDocumentId(tree);
+            List<String[]> candidates = new ArrayList<String[]>();
+            for (String[] child : treeChildren(tree, rootId)) {
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(child[2])
+                        && "apks".equals(child[1]))
+                    candidates.addAll(treeChildren(tree, child[0]));
+                else if (child[1] != null && child[1].toLowerCase().endsWith(".apk"))
+                    candidates.add(child);
+            }
+            int imported = 0;
+            StringBuilder names = new StringBuilder();
+            for (String[] doc : candidates) {
+                if (doc[1] == null || !doc[1].toLowerCase().endsWith(".apk")) continue;
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(tree, doc[0]);
+                InputStream in = getContentResolver().openInputStream(docUri);
+                if (in == null) continue;
+                try {
+                    ApkEntry e = library.importApk(in, "Termux build " + doc[1], "");
+                    imported++;
+                    names.append(e.fileName).append(' ');
+                } catch (Exception e) {
+                    log("build", "skipped " + doc[1] + ": " + e.getMessage());
+                } finally { in.close(); }
+            }
+            libraryGrouped = library.grouped();
+            final int n = imported;
+            log("build", "imported " + n + " built APKs: " + names);
+            main.post(new Runnable() { public void run() {
+                status(n == 0 ? "No APKs found in output folder (build something first)."
+                        : "Imported " + n + " built APK(s) into library.");
+                tab = "Library";
+                refresh();
+            }});
+        }}, null);
+    }
+
+    private void listBuildLogs() {
+        final String treeStr = settings.buildFolderUri();
+        if (treeStr.isEmpty()) {
+            status("Grant the Downloads/ApkManager folder first (Build tab).");
+            return;
+        }
+        bg(new Task() { public void run() throws Exception {
+            Uri tree = Uri.parse(treeStr);
+            String rootId = DocumentsContract.getTreeDocumentId(tree);
+            final List<String[]> logs = new ArrayList<String[]>();
+            for (String[] child : treeChildren(tree, rootId)) {
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(child[2])
+                        && "logs".equals(child[1])) {
+                    for (String[] doc : treeChildren(tree, child[0]))
+                        if (doc[1] != null && doc[1].toLowerCase().endsWith(".log"))
+                            logs.add(doc);
+                }
+            }
+            Collections.sort(logs, new Comparator<String[]>() {
+                public int compare(String[] a, String[] b) { return b[1].compareTo(a[1]); }
+            });
+            main.post(new Runnable() { public void run() {
+                if (logs.isEmpty()) { status("No build logs in output folder yet."); return; }
+                String[] items = new String[logs.size()];
+                for (int i = 0; i < items.length; i++) items[i] = logs.get(i)[1];
+                new AlertDialog.Builder(MainActivity.this).setTitle("Build logs")
+                        .setItems(items, new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int which) {
+                                viewTreeDoc(treeStr, logs.get(which));
+                            }
+                        }).setNegativeButton("Cancel", null).show();
+            }});
+        }}, null);
+    }
+
+    private void viewTreeDoc(final String treeStr, final String[] doc) {
+        bg(new Task() { public void run() throws Exception {
+            Uri uri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(treeStr), doc[0]);
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) throw new IOException("cannot open " + doc[1]);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0 && out.size() < 262144) out.write(buf, 0, n);
+            } finally { in.close(); }
+            final String text = out.toString("UTF-8");
+            main.post(new Runnable() { public void run() {
+                showText(doc[1], tail(text, 60000));
+            }});
+        }}, null);
+    }
+}

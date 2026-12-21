@@ -1,0 +1,179 @@
+import com.jon.edroid.json.Json;
+import com.jon.edroid.model.*;
+import com.jon.edroid.net.*;
+import com.jon.edroid.store.LogStore;
+import com.jon.edroid.termux.BuildScripts;
+import java.io.*;
+import java.util.*;
+
+/** Plain-main JVM tests for eDroid's pure-Java core. Exit 1 on any failure. */
+public class TestMain {
+    static int passed = 0, failed = 0;
+
+    static void check(String name, boolean ok) {
+        if (ok) { passed++; System.out.println("  ok  " + name); }
+        else { failed++; System.out.println("FAIL  " + name); }
+    }
+    static void eq(String name, Object want, Object got) {
+        boolean ok = want == null ? got == null : want.equals(got);
+        if (!ok) System.out.println("      want=" + want + " got=" + got);
+        check(name, ok);
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("== VersionCmp ==");
+        check("v1.2.3 > 1.2.2", VersionCmp.isNewer("v1.2.3", "1.2.2"));
+        check("1.0.0 == v1.0.0", VersionCmp.compare("1.0.0", "v1.0.0") == 0);
+        check("2.0 > 1.9.9", VersionCmp.isNewer("2.0", "1.9.9"));
+        check("1.10 > 1.9 (numeric)", VersionCmp.isNewer("1.10", "1.9"));
+        check("1.0 > 1.0-alpha", VersionCmp.isNewer("1.0", "1.0-alpha"));
+        check("1.0-rc1 > 1.0-beta2", VersionCmp.isNewer("1.0-rc1", "1.0-beta2"));
+        check("test-v0.4.2 parses", VersionCmp.isNewer("test-v0.4.2", "test-v0.4.1"));
+        check("android-v0.3.0 > 0.2.1", VersionCmp.isNewer("android-v0.3.0", "0.2.1"));
+        check("empty < 1.0", VersionCmp.compare("", "1.0") < 0);
+
+        System.out.println("== Names ==");
+        eq("canonical apk", "org.fdroid.fdroid_2.1.0-alpha1_2001001.apk",
+                Names.canonicalApk("org.fdroid.fdroid", "2.1.0-alpha1", 2001001));
+        eq("canonical sanitises", "com.x_1.0_beta_5.apk",
+                Names.canonicalApk("com.x", "1.0 beta", 5));
+        eq("jobName git url", "edroid", Names.jobName("https://github.com/jon44ai-svg/edroid.git"));
+        eq("jobName zip", "grayjay-pitch-phone", Names.jobName("grayjay-pitch-phone.zip"));
+        eq("jobName trailing slash", "llm.asm", Names.jobName("https://github.com/jon44ai-svg/llm.asm/"));
+        eq("humanSize MB", "13.1 MB", Names.humanSize(13710000));
+
+        System.out.println("== Json generic ==");
+        Object doc = Json.parse("{\"a\":[1,2.5,\"x\\u0041\",true,null],\"b\":{\"c\":\"d\"}}");
+        Map<String, Object> m = Json.asMap(doc);
+        eq("array size", 5, Json.asList(m.get("a")).size());
+        eq("unicode escape", "xA", Json.asList(m.get("a")).get(2));
+        eq("nested", "d", Json.asMap(m.get("b")).get("c"));
+        eq("roundtrip", "{\"k\":\"v\\\"q\",\"n\":42}",
+                Json.write(new LinkedHashMap<String, Object>() {{
+                    put("k", "v\"q"); put("n", 42L);
+                }}));
+
+        System.out.println("== GitHub releases sample ==");
+        String gh = "[{\"tag_name\":\"android-v0.3.0\",\"name\":\"Manimize\","
+                + "\"published_at\":\"2026-12-21T10:21:52Z\",\"prerelease\":false,"
+                + "\"html_url\":\"https://github.com/jon44ai-svg/Manimize/releases/tag/android-v0.3.0\","
+                + "\"assets\":[{\"name\":\"manimize-v0.3.0-debug.apk\",\"size\":1234567,"
+                + "\"browser_download_url\":\"https://github.com/jon44ai-svg/Manimize/releases/download/android-v0.3.0/manimize-v0.3.0-debug.apk\"},"
+                + "{\"name\":\"manimize-v0.3.0-debug.apk.sha256\",\"size\":90,"
+                + "\"browser_download_url\":\"https://example.invalid/x\"}]}]";
+        List<Object> rels = Json.asList(Json.parse(gh));
+        eq("one release", 1, rels.size());
+        Map<String, Object> rel = Json.asMap(rels.get(0));
+        eq("tag", "android-v0.3.0", Json.asString(rel.get("tag_name")));
+        eq("assets", 2, Json.asList(rel.get("assets")).size());
+        Github.Asset asset = new Github.Asset();
+        asset.name = "manimize-v0.3.0-debug.apk";
+        check("asset isApk", asset.isApk() && !asset.isZip());
+
+        System.out.println("== BuildScripts ==");
+        eq("bash quote", "'a'\\''b'", BuildScripts.q("a'b"));
+        String git = BuildScripts.gitBuild("https://github.com/jon44ai-svg/edroid.git", "assembleDebug");
+        check("git script clones", git.contains("git clone --depth 1 'https://github.com/jon44ai-svg/edroid.git'"));
+        check("git script caps workers", git.contains("--max-workers=1"));
+        check("git script aapt2 override", git.contains("aapt2FromMavenOverride"));
+        check("git script tees log", git.contains("tee \"$LOG\"")
+                && git.contains("ApkManager") && git.contains("/logs/"));
+        check("git script collects apks", git.contains("ApkManager\"") && git.contains("$OUT/apks/"));
+        check("git script BUILD OK/FAILED", git.contains("BUILD OK") && git.contains("BUILD FAILED"));
+        check("git script pipefail", git.contains("set -o pipefail"));
+        String evil = BuildScripts.gitBuild("https://x/y.git'; rm -rf ~; echo '", "assembleDebug");
+        check("git url injection quoted", !evil.contains("'; rm -rf ~; echo '\"")
+                && evil.contains("'\\''; rm -rf"));
+        String zip = BuildScripts.zipBuild("edroid-123-grayjay-pitch-phone.zip",
+                "grayjay-pitch-phone", "assembleUnstableDebug");
+        check("zip script unzips staged file",
+                zip.contains("ApkManager/zips/edroid-123-grayjay-pitch-phone.zip"));
+        check("zip script job dir", zip.contains("edroid-builds/grayjay-pitch-phone"));
+        check("zip script task", zip.contains("'assembleUnstableDebug'"));
+        String setup = BuildScripts.setupCheck();
+        check("setup check allow-external-apps", setup.contains("allow-external-apps"));
+
+        System.out.println("== LogStore rotation ==");
+        File logFile = File.createTempFile("edroid-test", ".log");
+        logFile.delete();
+        LogStore log = new LogStore(logFile);
+        log.log("test", "first line");
+        check("log written", log.tail(4096).contains("first line"));
+        // pad past 1 MB, then next log() must rotate
+        Writer w = new BufferedWriter(new FileWriter(logFile, true));
+        char[] pad = new char[8192];
+        Arrays.fill(pad, 'x');
+        for (int i = 0; i < 140; i++) { w.write(pad); w.write('\n'); }
+        w.close();
+        log.log("test", "after rotation");
+        File rotated = new File(logFile.getParentFile(), logFile.getName() + ".1");
+        check("rotated file exists", rotated.exists() && rotated.length() > 1024 * 1024);
+        check("new log has fresh line", log.tail(4096).contains("after rotation"));
+        log.clear();
+        check("clear works", log.tail(4096).contains("cleared"));
+        logFile.delete(); rotated.delete();
+
+        System.out.println("== F-Droid index (real) ==");
+        String indexPath = args.length > 0 ? args[0] : "/tmp/fd-index.json";
+        File index = new File(indexPath);
+        if (!index.exists()) {
+            System.out.println("  SKIP no index at " + indexPath);
+        } else {
+            long t0 = System.currentTimeMillis();
+            InputStream in = new BufferedInputStream(new FileInputStream(index), 65536);
+            List<FdroidApp> apps;
+            try { apps = FdroidRepo.parseIndex(in); } finally { in.close(); }
+            long ms = System.currentTimeMillis() - t0;
+            System.out.println("  parsed " + apps.size() + " packages in " + ms + " ms");
+            check("5150 packages", apps.size() == 5150);
+            FdroidApp fd = null;
+            for (FdroidApp a : apps) if (a.pkg.equals("org.fdroid.fdroid")) fd = a;
+            check("org.fdroid.fdroid present", fd != null);
+            if (fd != null) {
+                eq("fdroid name", "F-Droid", fd.name);
+                check("fdroid summary en-US", fd.summary.toLowerCase().contains("app store"));
+                eq("fdroid license", "GPL-3.0-or-later", fd.license);
+                eq("fdroid sourceCode", "https://gitlab.com/fdroid/fdroidclient", fd.sourceCode);
+                FdroidApp.Version latest = fd.latest();
+                check("fdroid latest exists", latest != null);
+                if (latest != null) {
+                    System.out.println("  fdroid latest: " + latest.versionName
+                            + " (" + latest.versionCode + ") " + latest.fileName
+                            + " sha " + Names.shortSha(latest.sha256));
+                    eq("fdroid latest versionCode", 2001001L, latest.versionCode);
+                    eq("fdroid latest file", "/org.fdroid.fdroid_2001001.apk", latest.fileName);
+                    eq("fdroid latest sha256",
+                            "599571f1c5ca13d6fc9aaff36fde36d754b91d09fa4e910f8530ba25033f29aa",
+                            latest.sha256);
+                    check("fdroid signer captured", latest.signerSha256.length() == 64);
+                }
+                check("versions sorted desc", fd.versions.size() < 2
+                        || fd.versions.get(0).versionCode >= fd.versions.get(1).versionCode);
+            }
+            List<FdroidApp> hits = FdroidRepo.search(apps, "termux", 100);
+            check("search 'termux' finds com.termux",
+                    hits.stream().anyMatch(a -> a.pkg.equals("com.termux")));
+            check("search limit respected", FdroidRepo.search(apps, "a", 10).size() == 10);
+            // catalog cache roundtrip (JSON-lines) for the whole catalog
+            File cacheDir = new File(System.getProperty("java.io.tmpdir"), "edroid-test-cache");
+            cacheDir.mkdirs();
+            File catalogFile = new File(cacheDir, "fdroid-catalog.jsonl");
+            Writer cw = new BufferedWriter(new OutputStreamWriter(
+                    new FileOutputStream(catalogFile), "UTF-8"), 65536);
+            for (FdroidApp a : apps) { cw.write(Json.write(FdroidRepo.appToJson(a))); cw.write("\n"); }
+            cw.close();
+            System.out.println("  catalog cache: " + catalogFile.length() + " bytes");
+            List<FdroidApp> cached = new FdroidRepo("https://f-droid.org/repo", cacheDir)
+                    .loadCachedCatalog();
+            eq("catalog roundtrip count", apps.size(), cached.size());
+            FdroidApp termux = null;
+            for (FdroidApp a : cached) if (a.pkg.equals("com.termux")) termux = a;
+            check("catalog roundtrip com.termux latest",
+                    termux != null && termux.latest() != null
+                    && termux.latest().fileName.startsWith("/com.termux_"));
+        }
+
+        System.out.println("\n" + passed + " passed, " + failed + " failed");
+        if (failed > 0) System.exit(1);
+    }
+}
