@@ -1,6 +1,7 @@
 import com.jon.edroid.json.Json;
 import com.jon.edroid.model.*;
 import com.jon.edroid.net.*;
+import com.jon.edroid.store.LogExport;
 import com.jon.edroid.store.LogStore;
 import com.jon.edroid.termux.BuildScripts;
 import java.io.*;
@@ -112,6 +113,48 @@ public class TestMain {
         log.clear();
         check("clear works", log.tail(4096).contains("cleared"));
         logFile.delete(); rotated.delete();
+
+        System.out.println("== Log export (edroid.log/1) ==");
+        File evDir = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-logtest-" + System.nanoTime());
+        evDir.mkdirs();
+        LogStore ls = new LogStore(new File(evDir, "edroid.log"));
+        ls.log("app", "started");
+        Map<String, Object> data = new LinkedHashMap<String, Object>();
+        data.put("job", "git-1"); data.put("exit_code", 1);
+        ls.log("error", "termux", "job git-1 exit=1\nBUILD FAILED", data);
+        ls.log("warn", "install", "unknown-sources not granted");
+        Map<String, Object> header = new LinkedHashMap<String, Object>();
+        Map<String, Object> appInfo = new LinkedHashMap<String, Object>();
+        appInfo.put("name", "eDroid"); appInfo.put("version", "1.0.1");
+        header.put("app", appInfo);
+        File bundle = new File(evDir, LogExport.fileName());
+        int[] counts = LogExport.export(ls.eventsFile(), bundle, header);
+        eq("export events", 3, counts[0]);
+        eq("export errors", 1, counts[1]);
+        eq("export warnings", 1, counts[2]);
+        List<String> lines = new ArrayList<String>();
+        BufferedReader br = new BufferedReader(new FileReader(bundle));
+        String ln; while ((ln = br.readLine()) != null) lines.add(ln);
+        br.close();
+        eq("bundle lines = header+3+footer", 5, lines.size());
+        Map<String, Object> h = Json.asMap(Json.parse(lines.get(0)));
+        eq("header schema", "edroid.log/1", Json.asString(h.get("schema")));
+        eq("header type", "header", Json.asString(h.get("type")));
+        check("header exported_at ISO", Json.asString(h.get("exported_at"))
+                .matches("\\d{4}-\\d{2}-\\d{2}T.*"));
+        Map<String, Object> ev = Json.asMap(Json.parse(lines.get(2)));
+        eq("event level", "error", Json.asString(ev.get("level")));
+        eq("event cat", "termux", Json.asString(ev.get("cat")));
+        check("event ts ISO", Json.asString(ev.get("ts"))
+                .matches("\\d{4}-\\d{2}-\\d{2}T.*"));
+        check("event seq/session", Json.asLong(ev.get("seq")) == 2
+                && !Json.asString(ev.get("session")).isEmpty());
+        eq("event data exit_code", 1L,
+                Json.asLong(Json.asMap(ev.get("data")).get("exit_code")));
+        Map<String, Object> foot = Json.asMap(Json.parse(lines.get(4)));
+        eq("footer type", "footer", Json.asString(foot.get("type")));
+        eq("footer errors", 1L, Json.asLong(foot.get("errors")));
 
         System.out.println("== F-Droid index (real) ==");
         String indexPath = args.length > 0 ? args[0] : "/tmp/fd-index.json";

@@ -8,7 +8,7 @@ import java.io.*;
 
 /** Serves library APKs/zips to the system installer via content:// URIs.
  *  Hand-written instead of AndroidX FileProvider (zero dependencies).
- *  URI shape: content://com.jon.edroid.files/apks/<fileName> (or zips/). */
+ *  URI shape: content://com.jon.edroid.files/apks/<fileName> (or zips/, logs/). */
 public class ApkFileProvider extends ContentProvider {
     public static Uri uriFor(String kind, String fileName) {
         return new Uri.Builder().scheme("content").authority("com.jon.edroid.files")
@@ -20,7 +20,7 @@ public class ApkFileProvider extends ContentProvider {
         java.util.List<String> seg = uri.getPathSegments();
         if (seg.size() != 2) throw new FileNotFoundException("bad uri " + uri);
         String kind = seg.get(0);
-        if (!kind.equals("apks") && !kind.equals("zips"))
+        if (!kind.equals("apks") && !kind.equals("zips") && !kind.equals("logs"))
             throw new FileNotFoundException("bad kind " + kind);
         File base = new File(getContext().getFilesDir(), kind);
         File f = new File(base, seg.get(1));
@@ -45,6 +45,8 @@ public class ApkFileProvider extends ContentProvider {
         if (name != null && name.toLowerCase().endsWith(".apk"))
             return "application/vnd.android.package-archive";
         if (name != null && name.toLowerCase().endsWith(".zip")) return "application/zip";
+        if (name != null && name.toLowerCase().endsWith(".jsonl"))
+            return "application/x-ndjson";
         return "application/octet-stream";
     }
 

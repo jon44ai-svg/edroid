@@ -24,7 +24,8 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.0";
+    static final String VERSION = "1.0.1";
+    static final int VERSION_CODE = 2;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -66,9 +67,15 @@ public class MainActivity extends Activity {
                                  String stderr, String error) {
                 String tail = tail(stdout, 1500) + (stderr == null || stderr.isEmpty()
                         ? "" : "\nstderr: " + tail(stderr, 500));
-                log("termux", "job " + jobId + " exit=" + exitCode
+                Map<String, Object> d = new LinkedHashMap<String, Object>();
+                d.put("job", jobId);
+                d.put("exit_code", exitCode);
+                if (error != null && !error.isEmpty()) d.put("error", error);
+                if (LogStore.get() != null) LogStore.get().log(
+                        exitCode == 0 ? "info" : "error", "termux",
+                        "job " + jobId + " exit=" + exitCode
                         + (error == null || error.isEmpty() ? "" : " error=" + error)
-                        + "\n" + tail);
+                        + "\n" + tail, d);
                 final String msg = exitCode == 0
                         ? "Termux job finished OK: " + jobId
                         : "Termux job " + jobId + " exit " + exitCode
@@ -953,6 +960,15 @@ public class MainActivity extends Activity {
 
     private void buildLogsScreen(LinearLayout root) {
         root.addView(buttonRow(
+                btn("Export logs for Quill (.jsonl)", new View.OnClickListener() {
+                    public void onClick(View v) { exportLogs(); }
+                })));
+        root.addView(tv("Structured export (schema edroid.log/1): header with "
+                + "app/device/Termux/state, one JSON event per line, footer "
+                + "with counts. Saved to Downloads/ApkManager/logs and "
+                + "offered via share sheet — send that file to Quill.",
+                12, false, 0xFFAAAAAA));
+        root.addView(buttonRow(
                 btn("Refresh", new View.OnClickListener() {
                     public void onClick(View v) { refresh(); }
                 }),
@@ -998,6 +1014,69 @@ public class MainActivity extends Activity {
         logView.setTypeface(Typeface.MONOSPACE);
         c.addView(logView);
         root.addView(c);
+    }
+
+    /** Builds the edroid.log/1 JSONL bundle, copies it to
+     *  Downloads/ApkManager/logs, and opens the share sheet for it. */
+    private void exportLogs() {
+        final String name = LogExport.fileName();
+        log("logs", "exporting log bundle " + name);
+        bg(new Task() { public void run() throws Exception {
+            Map<String, Object> app = new LinkedHashMap<String, Object>();
+            app.put("name", "eDroid");
+            app.put("version", VERSION);
+            app.put("version_code", VERSION_CODE);
+            app.put("package", getPackageName());
+            Map<String, Object> device = new LinkedHashMap<String, Object>();
+            device.put("manufacturer", Build.MANUFACTURER);
+            device.put("model", Build.MODEL);
+            device.put("android", Build.VERSION.RELEASE);
+            device.put("sdk", Build.VERSION.SDK_INT);
+            device.put("abi", Build.SUPPORTED_ABIS.length > 0
+                    ? Build.SUPPORTED_ABIS[0] : "");
+            Map<String, Object> termuxInfo = new LinkedHashMap<String, Object>();
+            termuxInfo.put("installed", termux.isInstalled());
+            termuxInfo.put("version", termux.isInstalled() ? termux.version() : "");
+            termuxInfo.put("run_command_granted", termux.hasPermission());
+            Map<String, Object> state = new LinkedHashMap<String, Object>();
+            state.put("library_apks", countLibrary());
+            state.put("zips", zips.size());
+            state.put("fdroid_catalog_apps", catalog.size());
+            state.put("fdroid_repo", settings.fdroidRepo());
+            state.put("github_user", settings.githubUser());
+            state.put("gradle_task", settings.gradleTask());
+            state.put("build_folder_granted",
+                    !settings.buildFolderUri().isEmpty());
+            Map<String, Object> header = new LinkedHashMap<String, Object>();
+            header.put("app", app);
+            header.put("device", device);
+            header.put("termux", termuxInfo);
+            header.put("state", state);
+
+            File dir = new File(getFilesDir(), "logs");
+            dir.mkdirs();
+            File out = new File(dir, name);
+            int[] counts = LogExport.export(
+                    LogStore.get() == null ? null : LogStore.get().eventsFile(),
+                    out, header);
+            Downloads.copyIn(MainActivity.this, out, "logs",
+                    "application/x-ndjson");
+            log("logs", "exported " + name + ": " + counts[0] + " events, "
+                    + counts[1] + " errors, " + counts[2] + " warnings");
+        }}, new Runnable() { public void run() {
+            status("Exported " + name + " to Downloads/ApkManager/logs");
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("application/x-ndjson");
+            i.putExtra(Intent.EXTRA_SUBJECT, name);
+            i.putExtra(Intent.EXTRA_STREAM, ApkFileProvider.uriFor("logs", name));
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivity(Intent.createChooser(i, "Send eDroid logs to Quill"));
+            } catch (Exception e) {
+                status("Exported to Downloads/ApkManager/logs/" + name
+                        + " (share failed: " + e.getMessage() + ")");
+            }
+        }});
     }
 
     // ---------- SAF pickers / folder grant ----------

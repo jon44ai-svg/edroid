@@ -15,6 +15,7 @@ export JAVA_TOOL_OPTIONS="-Xmx512m"
   src/com/jon/edroid/net/FdroidRepo.java \
   src/com/jon/edroid/net/GithubClient.java \
   src/com/jon/edroid/store/LogStore.java \
+  src/com/jon/edroid/store/LogExport.java \
   src/com/jon/edroid/termux/BuildScripts.java \
   tests/TestMain.java
 "$JAVA_HOME/bin/java" -cp "$OUT:$AJ" TestMain "${1:-/tmp/fd-index.json}"

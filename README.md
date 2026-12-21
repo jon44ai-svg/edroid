@@ -32,7 +32,30 @@ minSdk 29, targetSdk 34.
   Downloads, inspect contents, unzip & build in Termux, delete.
 - **Logs** — persistent in-app log (timestamped, rotated at ~1 MB) of
   downloads, syncs, installs and Termux jobs incl. exit codes; copy to
-  Downloads, share, clear, and view Termux build logs.
+  Downloads, share, clear, view Termux build logs, and **Export logs for
+  Quill** (structured bundle, schema below).
+
+## Log export schema (`edroid.log/1`)
+
+Logs tab → **Export logs for Quill (.jsonl)** writes
+`Downloads/ApkManager/logs/edroid-logs-YYYYMMDD-HHMMSS.jsonl` and opens
+the share sheet. JSON Lines, UTF-8, one object per line:
+
+```jsonl
+{"schema":"edroid.log/1","type":"header","exported_at":"2026-12-21T15:52:03.123+02:00","app":{"name":"eDroid","version":"1.0.1","version_code":2,"package":"com.jon.edroid"},"device":{"manufacturer":"realme","model":"RMX3741","android":"14","sdk":34,"abi":"arm64-v8a"},"termux":{"installed":true,"version":"0.118.0","run_command_granted":true},"state":{"library_apks":3,"zips":1,"fdroid_catalog_apps":5150,"fdroid_repo":"https://f-droid.org/repo","github_user":"jon44ai-svg","gradle_task":"assembleDebug","build_folder_granted":true}}
+{"type":"event","ts":"2026-12-21T15:50:01.004+02:00","seq":1,"session":"a1b2c3d4","level":"info","cat":"app","msg":"eDroid 1.0.1 started; …"}
+{"type":"event","ts":"…","seq":2,"session":"a1b2c3d4","level":"error","cat":"termux","msg":"job git-1 exit=1\n<output tail>","data":{"job":"git-1","exit_code":1}}
+{"type":"footer","events":2,"errors":1,"warnings":0}
+```
+
+Rules: `level` is `info|warn|error`; `cat` is the subsystem (`app`,
+`fdroid`, `github`, `library`, `zips`, `build`, `termux`, `install`,
+`copy`, `updates`, `update`, `folder`, `logs`, `error`); `data` is
+optional structured detail; timestamps are ISO 8601 with offset and
+millis; `seq`+`session` order events across app restarts. Termux build
+logs themselves stay as plain text in `Downloads/ApkManager/logs/`
+(one file per job); the export carries each job's exit code and output
+tail as an event. Send the `.jsonl` file to Quill as-is.
 
 ## Permissions — exactly three
 
