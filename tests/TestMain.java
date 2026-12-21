@@ -91,8 +91,23 @@ public class TestMain {
                 zip.contains("ApkManager/zips/edroid-123-grayjay-pitch-phone.zip"));
         check("zip script job dir", zip.contains("edroid-builds/grayjay-pitch-phone"));
         check("zip script task", zip.contains("'assembleUnstableDebug'"));
+        check("zip script prefers build-on-phone.sh route",
+                zip.contains("build-on-phone.sh")
+                && zip.contains("bash ./build-on-phone.sh install")
+                && zip.contains("script route"));
+        check("zip script collects grayjay apk from HOME",
+                zip.contains("grayjay-pitch-unstable-arm64.apk"));
+        check("gradlew invoked via bash, never exec'd (no /usr/bin/env shebang)",
+                zip.contains("bash ./gradlew") && !zip.contains("\n  ./gradlew"));
+        check("gradle failure hints at flavor task",
+                zip.contains("product flavors") && zip.contains("assembleUnstableDebug"));
         String setup = BuildScripts.setupCheck();
         check("setup check allow-external-apps", setup.contains("allow-external-apps"));
+        check("setup check accepts spaces around =",
+                setup.contains("allow-external-apps[[:space:]]*=")
+                && setup.contains("=[[:space:]]*true"));
+        check("setup check gradle is info-only",
+                setup.contains("info only") && !setup.contains("javac gradle"));
 
         System.out.println("== LogStore rotation ==");
         File logFile = File.createTempFile("edroid-test", ".log");

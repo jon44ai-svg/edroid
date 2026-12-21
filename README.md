@@ -87,6 +87,20 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 5. F-Droid tab → *Sync index* (first sync downloads the ~79 MB index,
    much less gzipped, then caches it).
 
+## Changelog
+
+- **v1.0.2** (2026-12-21) — build fixes from Jon's first on-device log:
+  a zip containing `build-on-phone.sh` (root or project parent) now builds
+  via `bash build-on-phone.sh install` (the supported entry) instead of the
+  generic gradle task, and the produced APK is collected into
+  `Downloads/ApkManager/apks/`; generic route invokes the wrapper as
+  `bash ./gradlew` (its `#!/usr/bin/env` shebang doesn't exist in Termux —
+  was exit 126) and hints at flavor tasks on failure; setup-check accepts
+  `allow-external-apps = true` (spaces) and no longer false-alarms
+  NOT SET; system `gradle` reported as info-only.
+- **v1.0.1** — structured log export (`edroid.log/1` JSONL).
+- **v1.0.0** — first release.
+
 ## Versioning
 
 Semver: GitHub release tags `vX.Y.Z` match `versionName`; `versionCode`

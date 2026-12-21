@@ -24,8 +24,8 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.1";
-    static final int VERSION_CODE = 2;
+    static final String VERSION = "1.0.2";
+    static final int VERSION_CODE = 3;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
