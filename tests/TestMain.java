@@ -178,7 +178,10 @@ public class TestMain {
         hist.start("job-2", "other", "", "max");
         BuildHistory reloaded = new BuildHistory(histFile);
         eq("history persisted", 2, reloaded.list().size());
-        eq("history interrupted marked", 1, reloaded.markInterrupted());
+        eq("R23 recent running survives restart", 0, reloaded.markInterrupted());
+        eq("R23 stale running marked interrupted", 1,
+                reloaded.markInterrupted(System.currentTimeMillis()
+                        + BuildHistory.RECONCILE_GRACE_MS + 1000));
         eq("history newest first", "job-2", reloaded.list().get(0).id);
         BuildHistory.Entry live = reloaded.start("job-3", "grayjay-pitch-phone",
                 "b22a", "balanced");
@@ -190,7 +193,8 @@ public class TestMain {
                         live.startedAt + 60000));
         eq("history step persisted", "Kotlin compile (phase 1/2)",
                 new BuildHistory(histFile).find("job-3").currentStep);
-        reloaded.markInterrupted();
+        reloaded.markInterrupted(System.currentTimeMillis()
+                + BuildHistory.RECONCILE_GRACE_MS + 120000);
         check("history revive interrupted",
                 reloaded.revive("job-3", "Dex + package (phase 2/2)",
                         System.currentTimeMillis()));
@@ -214,6 +218,107 @@ public class TestMain {
                 zipScript.contains("edroid_step \"Hashing zip\"")
                 && zipScript.contains("edroid_step \"Building\"")
                 && zipScript.contains("edroid_step \"Finished\""));
+
+        System.out.println("== Build-process safety (R23) ==");
+        // R23.1/R23.3 single-flight + reconciliation
+        File r23File = File.createTempFile("edroid-r23", ".json");
+        r23File.delete();
+        BuildHistory r23 = new BuildHistory(r23File);
+        check("R23 no active build initially",
+                !r23.hasActiveBuild(System.currentTimeMillis()));
+        BuildHistory.Entry b1 = r23.start("grayjay-aaa-1", "grayjay-pitch-phone",
+                "58ac5221", "balanced");
+        eq("R23 running build holds slot", b1.id,
+                r23.activeEntry(System.currentTimeMillis()).id);
+        // Simulate self-update restart 5 min in: still running, slot held.
+        BuildHistory afterRestart = new BuildHistory(r23File);
+        eq("R23 restart within grace marks none", 0,
+                afterRestart.markInterrupted(b1.startedAt + 5 * 60 * 1000));
+        check("R23 reconciling build still active",
+                afterRestart.hasActiveBuild(b1.startedAt + 5 * 60 * 1000));
+        // Late callback finishes it with original identity/duration base.
+        BuildHistory.Entry late = afterRestart.finish("grayjay-aaa-1", 1,
+                "BUILD FAILED\nlog saved: /dl/logs/job1.log\n");
+        check("R23 late callback records failure",
+                late != null && "failure".equals(late.status));
+        eq("R23 late callback keeps zip sha", "58ac5221", late.zipSha256);
+        eq("R23 late callback keeps startedAt", b1.startedAt, late.startedAt);
+        check("R23 slot free after callback",
+                !afterRestart.hasActiveBuild(System.currentTimeMillis()));
+        // Stale interrupted: slot free, but callback still lands.
+        BuildHistory.Entry b2 = afterRestart.start("grayjay-bbb-1",
+                "grayjay-pitch-phone", "b22a7424", "balanced");
+        afterRestart.markInterrupted(b2.startedAt
+                + BuildHistory.RECONCILE_GRACE_MS + 1000);
+        eq("R23 stale entry interrupted", "interrupted",
+                afterRestart.find(b2.id).status);
+        check("R23 stale interrupted frees slot",
+                !afterRestart.hasActiveBuild(b2.startedAt
+                        + BuildHistory.RECONCILE_GRACE_MS + 1000));
+        check("R23 recent interrupted holds slot",
+                afterRestart.find(b2.id).isActive(b2.startedAt + 60 * 1000));
+        BuildHistory.Entry late2 = afterRestart.finish(b2.id, 0, "BUILD OK");
+        check("R23 callback revives interrupted to success",
+                late2 != null && "success".equals(late2.status)
+                && "b22a7424".equals(late2.zipSha256));
+        // Manual mark-interrupted escape hatch frees the slot at once.
+        BuildHistory.Entry b3 = afterRestart.start("grayjay-ccc-1",
+                "grayjay-pitch-phone", "b22a7424", "balanced");
+        check("R23 manual mark interrupted",
+                afterRestart.markInterruptedById(b3.id));
+        check("R23 manual mark frees slot",
+                !afterRestart.hasActiveBuild(System.currentTimeMillis()));
+        // Legacy duplicate ids: newest open entry wins the callback.
+        afterRestart.start("dup-1", "old", "oldsha", "balanced");
+        afterRestart.finish("dup-1", 0, "BUILD OK");
+        afterRestart.start("dup-1", "new", "newsha", "balanced");
+        BuildHistory.Entry dup = afterRestart.finish("dup-1", 1, "BUILD FAILED");
+        eq("R23 duplicate id callback hits newest", "newsha", dup.zipSha256);
+
+        // R23.4 excerpt keeps root cause, not just stack tail
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < 400; i++)
+            big.append("> Task :app:someTask").append(i).append(" UP-TO-DATE\n");
+        big.append("FAILURE: Build failed with an exception.\n\n")
+           .append("* What went wrong:\n")
+           .append("Execution failed for task ':app:compileUnstableDebugKotlin'.\n")
+           .append("> Compilation error. See log for more details\n")
+           .append("e: /home/u/grayjay/File.kt:42:13 Unresolved reference: pitchShift\n");
+        for (int i = 0; i < 400; i++)
+            big.append("        at org.gradle.internal.work.Queue.run(Queue.java:")
+               .append(i).append(")\n");
+        big.append("BUILD FAILED in 8m 48s\n41 actionable tasks: 41 executed\n")
+           .append("log saved: /dl/logs/grayjay-235728.log\n");
+        String excerpt = BuildHistory.excerptFor(big.toString());
+        check("R23 excerpt capped", excerpt.length() <= BuildHistory.EXCERPT_MAX);
+        check("R23 excerpt keeps FAILURE block", excerpt.contains("FAILURE:"));
+        check("R23 excerpt keeps What went wrong",
+                excerpt.contains("What went wrong"));
+        check("R23 excerpt keeps root cause",
+                excerpt.contains("Unresolved reference: pitchShift"));
+        check("R23 excerpt keeps tail", excerpt.contains("BUILD FAILED in 8m 48s")
+                && excerpt.contains("log saved: /dl/logs/grayjay-235728.log"));
+        StringBuilder errs = new StringBuilder();
+        for (int i = 0; i < 500; i++) errs.append("noise line ").append(i).append("\n");
+        errs.append("e: /x/Y.kt:7:1 Type mismatch: inferred String but Int expected\n");
+        for (int i = 0; i < 500; i++) errs.append("stack frame ").append(i).append("\n");
+        String errExcerpt = BuildHistory.excerptFor(errs.toString());
+        check("R23 excerpt keeps e: line without FAILURE block",
+                errExcerpt.contains("Type mismatch"));
+        eq("R23 short output excerpt unchanged", "BUILD OK",
+                BuildHistory.excerptFor("BUILD OK"));
+
+        // R23.5 replacement target canonicalisation
+        eq("R23 replacement target strips (4)", "build-on-phone.sh",
+                Names.canonicalReplacementTarget("build-on-phone (4).sh"));
+        eq("R23 replacement target strips __4_", "build-on-phone.sh",
+                Names.canonicalReplacementTarget("build-on-phone__4_.sh"));
+        eq("R23 replacement target keeps plain name", "File.kt",
+                Names.canonicalReplacementTarget("File.kt"));
+        eq("R23 replacement target keeps meaningful year", "notes (2026).txt",
+                Names.canonicalReplacementTarget("notes (2026).txt"));
+        eq("R23 replacement target no extension", "Makefile",
+                Names.canonicalReplacementTarget("Makefile (2)"));
 
         System.out.println("== DiffUtil + PatchStore (R20) ==");
         String diff = DiffUtil.unified("a\nb\nc\n", "a\nB\nc\nd\n", "old", "new");

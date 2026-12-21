@@ -89,6 +89,25 @@ public final class Names {
         return true;
     }
 
+    /**
+     * R23.5 suggested target path for an uploaded replacement file.
+     * Downloads rename repeats with a duplicate counter
+     * ("build-on-phone (4).sh"); the counter is not part of the file's
+     * identity in the build tree, so the suggested target strips it
+     * ("build-on-phone.sh") while the display name keeps the original.
+     * Extension and meaningful parenthesised text are preserved.
+     */
+    public static String canonicalReplacementTarget(String pickedName) {
+        String s = pickedName == null ? "" : pickedName.trim();
+        int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (slash >= 0) s = s.substring(slash + 1);
+        if (s.isEmpty()) return "";
+        int dot = s.lastIndexOf('.');
+        String base = dot > 0 ? s.substring(0, dot) : s;
+        String ext = dot > 0 ? s.substring(dot) : "";
+        return stripDuplicateSuffix(base) + ext;
+    }
+
     /** Repo/job name from a git URL or zip name: last path segment, no .git/.zip.
      *  Zip duplicate counters (" (5)" / "__5_") are stripped so the build
      *  directory, patch store and extraction cache stay stable. */

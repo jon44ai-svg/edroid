@@ -95,6 +95,22 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.0.6** (2026-12-22) — build-process safety (R23, from Jon's
+  2026-12-22 log): single-flight builds (a second build is refused
+  while one is running in Termux — two Gradle builds in one tree
+  collide; a reconciled entry from before a restart can be marked
+  interrupted explicitly); self-update guard (installing eDroid over
+  itself while a build runs warns and defers, explicit override
+  only); interrupted reconciliation (a restart/self-update no longer
+  finalises a recent build as interrupted — it stays running pending
+  the Termux callback/log activity, job ids are unique across
+  updates, and a late callback records the real result with the
+  original zip sha/duration); error excerpts keep the
+  FAILURE/What-went-wrong root-cause block plus the tail (8 KB cap)
+  in history and log export instead of the stack tail only;
+  replacement uploads suggest a canonical target with the download
+  duplicate counter stripped ("build-on-phone (4).sh" ->
+  "build-on-phone.sh"). Setup-check no longer pollutes build history.
 - **v1.0.5** (2026-12-22) — UI/UX polish + live build progress:
   rounded pill buttons/tabs/cards/inputs with ripple + press
   animation, tab fade/slide with staggered cards, segmented compute

@@ -27,8 +27,8 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.5";
-    static final int VERSION_CODE = 6;
+    static final String VERSION = "1.0.6";
+    static final int VERSION_CODE = 7;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -99,11 +99,22 @@ public class MainActivity extends Activity {
         int interrupted = buildHistory.markInterrupted();
         if (interrupted > 0)
             log("build", interrupted + " previous build(s) marked interrupted (no result reported)");
+        // R23.3: recent running entries survive the restart pending
+        // reconciliation (Termux may still be building; callback or
+        // log activity will settle them). They hold the build slot.
+        BuildHistory.Entry pending = buildHistory.activeEntry(System.currentTimeMillis());
+        if (pending != null)
+            log("build", "previous build " + pending.name + " (" + pending.id
+                    + ") still active after restart; waiting for Termux result/log");
         termux = new TermuxBridge(this, new TermuxBridge.Callback() {
             public void onResult(String jobId, int exitCode, String stdout,
                                  String stderr, String error) {
-                String tail = tail(stdout, 1500) + (stderr == null || stderr.isEmpty()
-                        ? "" : "\nstderr: " + tail(stderr, 500));
+                pendingJobs.remove(jobId);
+                // R23.4: log excerpt keeps the FAILURE/root-cause block,
+                // not just the stack tail (job-1's cause was lost that way).
+                String tail = BuildHistory.excerptFor(
+                        (stdout == null ? "" : stdout)
+                        + (stderr == null || stderr.isEmpty() ? "" : "\nstderr: " + stderr));
                 Map<String, Object> d = new LinkedHashMap<String, Object>();
                 d.put("job", jobId);
                 d.put("exit_code", exitCode);
@@ -607,7 +618,42 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private void install(ApkEntry e) {
+    private void install(final ApkEntry e) {
+        // R23.2 self-update guard: installing eDroid over itself
+        // restarts the app mid-build. Termux keeps building, but the
+        // result callback/history can be delayed or lost and the new
+        // instance used to mark the build interrupted. Defer unless
+        // Jon explicitly overrides.
+        if (getPackageName().equals(e.pkg)) {
+            final BuildHistory.Entry active =
+                    buildHistory.activeEntry(System.currentTimeMillis());
+            if (active != null) {
+                log("update", "self-update install deferred: build " + active.name
+                        + " still active");
+                new AlertDialog.Builder(this)
+                        .setTitle("Build still running")
+                        .setMessage("'" + active.name + "' is still building in Termux"
+                                + " (started " + date(active.startedAt) + ", "
+                                + Names.humanDuration(active.durationMs()) + " so far).\n\n"
+                                + "Updating eDroid now restarts eDroid. Termux keeps "
+                                + "building, but the result callback and build history "
+                                + "may be delayed or lost. Recommended: wait until the "
+                                + "build finishes, then install the update from the library.")
+                        .setNegativeButton("Wait for build", null)
+                        .setPositiveButton("Install anyway", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) {
+                                log("update", "self-update install override during build "
+                                        + active.name);
+                                doInstall(e);
+                            }
+                        }).show();
+                return;
+            }
+        }
+        doInstall(e);
+    }
+
+    private void doInstall(ApkEntry e) {
         if (!getPackageManager().canRequestPackageInstalls()) {
             status("Allow eDroid to install apps, then tap Install again.");
             log("install", "unknown-sources permission not yet granted");
@@ -983,9 +1029,17 @@ public class MainActivity extends Activity {
                             + " has no APK asset.");
                     return;
                 }
+                BuildHistory.Entry activeBuild =
+                        buildHistory.activeEntry(System.currentTimeMillis());
                 confirm("Update eDroid to " + rel.tag + "?",
                         "Downloads " + asset.name + " (" + Names.humanSize(asset.size)
-                                + ") from GitHub into the library, then offers install.",
+                                + ") from GitHub into the library, then offers install."
+                                + (activeBuild == null ? ""
+                                   : "\n\n⚠ A build ('" + activeBuild.name + "') is still "
+                                     + "running in Termux. Downloading is safe, but do not "
+                                     + "install the update until the build finishes — "
+                                     + "installing restarts eDroid and can lose the build "
+                                     + "result callback."),
                         new Runnable() { public void run() {
                             Github.Repo self = new Github.Repo();
                             self.fullName = SELF_OWNER + "/" + SELF_REPO;
@@ -999,15 +1053,74 @@ public class MainActivity extends Activity {
     // ---------- Build tab ----------
 
     private void runTermuxJob(String label, String script) {
-        runTermuxJob(label, script, "");
+        runTermuxJob(label, script, "", true);
     }
 
     private void runTermuxJob(String label, String script, String zipSha256) {
+        runTermuxJob(label, script, zipSha256, true);
+    }
+
+    /**
+     * R23.1 single-flight: one build at a time. Two Gradle builds in
+     * the same Termux tree collide (2026-12-22 log: job-2 started
+     * while job-1 still ran). A build started by this process refuses
+     * outright; a reconciled entry from before a restart (Termux may
+     * or may not still be building it) can be explicitly marked
+     * interrupted by Jon, who can see the Termux session. Setup-check
+     * is exempt and not recorded in build history.
+     */
+    private void runTermuxJob(final String label, final String script,
+                              final String zipSha256, boolean recordHistory) {
+        if (recordHistory) {
+            final BuildHistory.Entry active =
+                    buildHistory.activeEntry(System.currentTimeMillis());
+            if (active != null) {
+                log("build", "refused second build '" + label + "': '" + active.name
+                        + "' (" + active.id + ") still active");
+                status("Build already running: " + active.name
+                        + " — wait for it to finish.");
+                AlertDialog.Builder b = new AlertDialog.Builder(this)
+                        .setTitle("Build already running")
+                        .setMessage("'" + active.name + "' is still building in Termux"
+                                + " (started " + date(active.startedAt) + ", "
+                                + Names.humanDuration(active.durationMs()) + " so far"
+                                + (active.currentStep.isEmpty() ? ""
+                                   : ", step: " + active.currentStep)
+                                + ").\n\nStarting '" + label + "' now would run two "
+                                + "builds in the same Termux tree and they would collide. "
+                                + "Wait for the running build to finish.")
+                        .setNegativeButton("Wait", null);
+                if (!pendingJobs.containsKey(active.id)) {
+                    // Not started by this process (eDroid restarted):
+                    // Jon can confirm from Termux that it is really done.
+                    b.setPositiveButton("It's done — mark interrupted & start",
+                            new DialogInterface.OnClickListener() {
+                                public void onClick(DialogInterface d, int w) {
+                                    buildHistory.markInterruptedById(active.id);
+                                    log("build", "previous build " + active.name
+                                            + " marked interrupted by user; starting "
+                                            + label);
+                                    runTermuxJob(label, script, zipSha256, true);
+                                }
+                            });
+                }
+                b.show();
+                return;
+            }
+        }
         status("Sent to Termux: " + label + " (watch the Termux session)");
-        String jobId = termux.run(label, script);
-        buildHistory.start(jobId, label, zipSha256, settings.computeProfile());
-        log("build", "build started: " + label + " profile=" + settings.computeProfile()
-                + (zipSha256.isEmpty() ? "" : " zip sha " + Names.shortSha(zipSha256)));
+        String jobId = termux.newJobId(label);
+        if (recordHistory) {
+            // Record before sending: an error callback can fire
+            // synchronously inside run() and must find its entry.
+            pendingJobs.put(jobId, label);
+            buildHistory.start(jobId, label, zipSha256, settings.computeProfile());
+            log("build", "build started: " + label + " profile=" + settings.computeProfile()
+                    + (zipSha256.isEmpty() ? "" : " zip sha " + Names.shortSha(zipSha256)));
+        } else {
+            log("build", "job started (not a build): " + label);
+        }
+        termux.run(label, script, jobId);
         if (tab.equals("Build")) refresh();
     }
 
@@ -1031,7 +1144,7 @@ public class MainActivity extends Activity {
                 }),
                 btn("Setup check", new View.OnClickListener() {
                     public void onClick(View v) {
-                        runTermuxJob("setup-check", BuildScripts.setupCheck());
+                        runTermuxJob("setup-check", BuildScripts.setupCheck(), "", false);
                     }
                 })));
         root.addView(st);
@@ -1947,15 +2060,22 @@ public class MainActivity extends Activity {
             final ZipStore.ZipEntry targetZip = pendingUploadZip;
             if (targetZip == null) return;
             final String pickedName = displayName(uri);
+            // R23.5: suggested target strips the download duplicate
+            // counter ("build-on-phone (4).sh" -> "build-on-phone.sh");
+            // the display name keeps the picked name.
+            final String suggestedTarget = Names.canonicalReplacementTarget(pickedName);
             final EditText targetInput = input(
                     isPatch ? "Strip level (-pN, usually 1)"
                             : "Target path in build tree (e.g. grayjay-pitch/app/src/…/File.kt)",
-                    isPatch ? "1" : "", false);
+                    isPatch ? "1" : suggestedTarget, false);
             LinearLayout layout = new LinearLayout(this);
             layout.setOrientation(LinearLayout.VERTICAL);
             layout.setPadding(dp(16), dp(8), dp(16), dp(8));
             layout.addView(tv((isPatch ? "Apply patch " : "Replace file with ")
                     + pickedName + " in " + targetZip.name
+                    + (!isPatch && !suggestedTarget.equals(pickedName)
+                       ? "\nSuggested target: " + suggestedTarget
+                         + " (duplicate counter stripped)" : "")
                     + "\nDry-run first for patches; backups .edroid-bak; "
                     + "recorded in history/log.", 13, false, 0xFFCCCCCC));
             layout.addView(targetInput);
@@ -1974,7 +2094,7 @@ public class MainActivity extends Activity {
                                             Names.jobName(targetZip.name),
                                             isPatch ? "patch" : "replacement",
                                             pickedName,
-                                            target.isEmpty() ? (isPatch ? "1" : pickedName) : target,
+                                            target.isEmpty() ? (isPatch ? "1" : suggestedTarget) : target,
                                             in);
                                     log("patches", "added " + item.kind + " " + item.name
                                             + " sha " + Names.shortSha(item.sha256)

@@ -83,9 +83,22 @@ public class TermuxBridge {
     }
 
     /** Runs a bash script in a foreground Termux session so Jon can watch it.
-     *  Returns the job id used in the result callback. */
+     *  Returns the job id used in the result callback. R23.3: the id
+     *  embeds the start time so it stays unique across eDroid restarts
+     *  / self-updates (a bare per-process counter repeated ids, which
+     *  could match a late callback to the wrong history entry). */
+    /** Unique job id; callers record history before run() so a
+     *  synchronous error callback still finds its entry. */
+    public String newJobId(String jobLabel) {
+        return jobLabel + "-" + Long.toString(System.currentTimeMillis(), 36)
+                + "-" + (++seq);
+    }
+
     public String run(String jobLabel, String script) {
-        String id = jobLabel + "-" + (++seq);
+        return run(jobLabel, script, newJobId(jobLabel));
+    }
+
+    public String run(String jobLabel, String script, String id) {
         if (!isInstalled()) {
             callback.onResult(id, -1, "", "", "Termux is not installed");
             return id;

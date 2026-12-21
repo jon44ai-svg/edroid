@@ -6,10 +6,19 @@ import java.util.*;
 
 /** R19 persistent build history: one JSON file in app-private storage.
  *  Records start immediately (so a killed Termux job still leaves a
- *  trace) and completes on the Termux result callback; entries still
- *  "running" at next launch are marked interrupted. Pure Java (JVM-tested). */
+ *  trace) and completes on the Termux result callback. R23: an entry
+ *  still "running" at next launch is only marked interrupted once its
+ *  last activity is older than the reconciliation grace window — a
+ *  self-update restart minutes into a build must not finalise a build
+ *  Termux is still running; its late callback (matched by persisted
+ *  job id) still records the real result. Pure Java (JVM-tested). */
 public class BuildHistory {
     public static final int MAX_ENTRIES = 100;
+    /** R23.4 excerpt cap: root-cause head + tail, not tail only. */
+    public static final int EXCERPT_MAX = 8000;
+    /** R23.3: activity this recent at restart = build may still be
+     *  running in Termux; keep it "running" pending reconciliation. */
+    public static final long RECONCILE_GRACE_MS = 20L * 60 * 1000;
 
     public static class Entry {
         public String id = "";
@@ -32,10 +41,30 @@ public class BuildHistory {
 
         public boolean isRunning() { return "running".equals(status); }
 
+        /** Last sign of life: start, or latest polled step update. */
+        public long lastActivityAt() {
+            // stepUpdatedAt starts at startedAt and only moves forward
+            // (manual mark-interrupted backdates it on purpose).
+            return stepUpdatedAt > 0 ? stepUpdatedAt : startedAt;
+        }
+
+        /**
+         * R23.1/R23.3: counts as occupying the single build slot —
+         * running, or interrupted so recently that Termux may still
+         * be building it (callback/log activity can still revive it).
+         */
+        public boolean isActive(long now) {
+            if (isRunning()) return true;
+            return "interrupted".equals(status)
+                    && now - lastActivityAt() < RECONCILE_GRACE_MS;
+        }
+
         /** Elapsed so far for a running build; total once finished. */
         public long elapsedMs(long now) {
             if (finishedAt > startedAt) return finishedAt - startedAt;
             if (isRunning() && startedAt > 0) return Math.max(0, now - startedAt);
+            if ("interrupted".equals(status) && lastActivityAt() > startedAt)
+                return lastActivityAt() - startedAt;
             return 0;
         }
 
@@ -150,26 +179,96 @@ public class BuildHistory {
         return e;
     }
 
+    /**
+     * Record the Termux callback. R23.3: works for running and
+     * interrupted entries alike (a callback arriving after a restart /
+     * self-update revives the entry to its real result, keeping the
+     * original startedAt/zipSha so duration and identity stay right).
+     * Legacy job ids were a per-process counter and can repeat across
+     * updates, so the newest still-open entry with the id wins.
+     */
     public synchronized Entry finish(String id, int exitCode, String stdoutTail) {
+        Entry match = null;
         for (Entry e : entries) {
             if (!e.id.equals(id)) continue;
-            e.finishedAt = System.currentTimeMillis();
-            e.exitCode = exitCode;
-            e.status = exitCode == 0 ? "success" : "failure";
-            e.currentStep = exitCode == 0 ? "Finished" : "Failed (exit " + exitCode + ")";
-            e.stepUpdatedAt = e.finishedAt;
-            if (stdoutTail != null) {
-                e.excerpt = stdoutTail.length() > 2000
-                        ? stdoutTail.substring(stdoutTail.length() - 2000) : stdoutTail;
-                e.logPath = extractAfter(stdoutTail, "log saved: ");
-                e.scriptSha256 = extractAfter(stdoutTail, "build-on-phone.sh sha256: ");
-                String apk = extractAfter(stdoutTail, "APK also at: ");
-                if (!apk.isEmpty()) e.apkPath = apk.split(" and ")[0].trim();
-            }
-            save();
-            return e;
+            if (e.isRunning() || "interrupted".equals(e.status)) match = e;
+            else if (match == null) match = e;
         }
-        return null;
+        if (match == null) return null;
+        Entry e = match;
+        e.finishedAt = System.currentTimeMillis();
+        e.exitCode = exitCode;
+        e.status = exitCode == 0 ? "success" : "failure";
+        e.currentStep = exitCode == 0 ? "Finished" : "Failed (exit " + exitCode + ")";
+        e.stepUpdatedAt = e.finishedAt;
+        if (stdoutTail != null) {
+            e.excerpt = excerptFor(stdoutTail);
+            e.logPath = extractAfter(stdoutTail, "log saved: ");
+            e.scriptSha256 = extractAfter(stdoutTail, "build-on-phone.sh sha256: ");
+            String apk = extractAfter(stdoutTail, "APK also at: ");
+            if (!apk.isEmpty()) e.apkPath = apk.split(" and ")[0].trim();
+        }
+        save();
+        return e;
+    }
+
+    /**
+     * R23.4: excerpt that keeps the root cause. Gradle prints
+     * "FAILURE: Build failed… * What went wrong: <cause>" well before
+     * the stack-trace tail; keeping only the last N chars (the old
+     * behaviour) threw the cause away — exactly what happened to
+     * job-1 in Jon's 2026-12-22 log. Keep the failure block (or the
+     * first error lines) plus the tail, capped at EXCERPT_MAX.
+     */
+    public static String excerptFor(String output) {
+        if (output == null) return "";
+        if (output.length() <= EXCERPT_MAX) return output;
+        int tailLen = 3000;
+        String tail = output.substring(output.length() - tailLen);
+        String head = failureBlock(output);
+        if (head.isEmpty()) head = errorLines(output);
+        if (head.isEmpty())
+            head = output.substring(0, EXCERPT_MAX - tailLen - 64);
+        String joined = head + "\n…[excerpt: root-cause lines + tail; "
+                + "full log in Downloads/ApkManager/logs]…\n" + tail;
+        return joined.length() <= EXCERPT_MAX ? joined
+                : joined.substring(0, EXCERPT_MAX);
+    }
+
+    /** The "FAILURE: … * What went wrong: …" block, if present. */
+    private static String failureBlock(String output) {
+        int i = output.indexOf("FAILURE:");
+        if (i < 0) i = output.indexOf("What went wrong");
+        if (i < 0) return "";
+        int start = Math.max(0, i - 200);
+        int end = Math.min(output.length(), i + 3800);
+        // Do not duplicate what the tail already shows.
+        end = Math.min(end, output.length() - 3000);
+        if (end <= start) return "";
+        return output.substring(start, end);
+    }
+
+    /** First error-looking lines (Kotlin e:, error:, Caused by:, …). */
+    private static String errorLines(String output) {
+        StringBuilder sb = new StringBuilder();
+        String[] lines = output.split("\n");
+        int kept = 0;
+        for (int i = 0; i < lines.length && kept < 40; i++) {
+            String t = lines[i].trim();
+            boolean hit = t.startsWith("e: ") || t.startsWith("error:")
+                    || t.startsWith("error ") || t.contains("Caused by:")
+                    || t.endsWith("FAILED") || t.contains("BUILD FAILED")
+                    || t.contains("Exception") && t.contains(": ");
+            if (!hit) continue;
+            sb.append(lines[i]).append('\n');
+            kept++;
+            // A couple of context lines after a cause line.
+            if (t.contains("Caused by:") || t.startsWith("e: "))
+                for (int j = 1; j <= 2 && i + j < lines.length; j++)
+                    sb.append(lines[i + j]).append('\n');
+            if (sb.length() > 3800) break;
+        }
+        return sb.toString();
     }
 
     private static String extractAfter(String text, String marker) {
@@ -189,7 +288,8 @@ public class BuildHistory {
             if (step.equals(e.currentStep) && updatedAt <= e.stepUpdatedAt)
                 return false;
             e.currentStep = step;
-            e.stepUpdatedAt = updatedAt > 0 ? updatedAt : System.currentTimeMillis();
+            e.stepUpdatedAt = Math.max(e.stepUpdatedAt,
+                    updatedAt > 0 ? updatedAt : System.currentTimeMillis());
             save();
             return true;
         }
@@ -221,20 +321,64 @@ public class BuildHistory {
         return null;
     }
 
-    /** Entries still running from a previous process = interrupted. */
     public synchronized int markInterrupted() {
+        return markInterrupted(System.currentTimeMillis());
+    }
+
+    /**
+     * R23.3 startup reconciliation. A "running" entry from a previous
+     * process is NOT finalised as interrupted while its last activity
+     * is inside the grace window: eDroid restarting (self-update)
+     * does not stop Termux, and the callback may still arrive. It
+     * stays "running" (single-flight slot occupied, live card shown)
+     * until the callback finishes it, log polling revives/updates it,
+     * or a later launch finds it stale. Returns how many were marked
+     * interrupted now. stepUpdatedAt is deliberately not bumped: it
+     * records the build's last activity, not eDroid's restart.
+     */
+    public synchronized int markInterrupted(long now) {
         int marked = 0;
         for (Entry e : entries) {
-            if ("running".equals(e.status)) {
-                e.status = "interrupted";
-                if (e.finishedAt == 0) e.finishedAt = e.startedAt;
-                e.currentStep = "Interrupted (no result reported)";
-                e.stepUpdatedAt = System.currentTimeMillis();
-                marked++;
+            if (!"running".equals(e.status)) continue;
+            if (now - e.lastActivityAt() < RECONCILE_GRACE_MS) {
+                e.currentStep = "Waiting for Termux result (eDroid restarted)";
+                continue;
             }
+            e.status = "interrupted";
+            e.currentStep = "Interrupted (no result reported)";
+            marked++;
         }
-        if (marked > 0) save();
+        save();
         return marked;
+    }
+
+    /** R23.1: newest entry occupying the single build slot, or null. */
+    public synchronized Entry activeEntry(long now) {
+        Entry active = null;
+        for (Entry e : entries)
+            if (e.isActive(now)) active = e;
+        return active;
+    }
+
+    public synchronized boolean hasActiveBuild(long now) {
+        return activeEntry(now) != null;
+    }
+
+    /** Manual escape hatch: user confirmed Termux is not building it. */
+    public synchronized boolean markInterruptedById(String id) {
+        for (Entry e : entries) {
+            if (!e.id.equals(id)) continue;
+            if (!e.isRunning() && !"interrupted".equals(e.status)) return false;
+            e.status = "interrupted";
+            e.currentStep = "Interrupted (marked by user)";
+            // Backdate activity so it no longer holds the build slot;
+            // a late callback can still finish it with the real result.
+            e.stepUpdatedAt = Math.min(e.stepUpdatedAt,
+                    System.currentTimeMillis() - RECONCILE_GRACE_MS - 1);
+            save();
+            return true;
+        }
+        return false;
     }
 
     public synchronized void delete(String id) {
