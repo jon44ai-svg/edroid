@@ -110,6 +110,34 @@ public class LogStore {
         } catch (Exception e) { return "(cannot read log: " + e + ")"; }
     }
 
+    /** R24: structured events (JSONL) for the timeline viewer, tail-capped. */
+    public synchronized String eventsText(int maxBytes) {
+        try {
+            if (!eventsFile.exists()) return "";
+            long len = eventsFile.length();
+            long skip = Math.max(0, len - maxBytes);
+            InputStream in = new BufferedInputStream(new FileInputStream(eventsFile));
+            try {
+                long skipped = 0;
+                while (skipped < skip) {
+                    long n = in.skip(skip - skipped);
+                    if (n <= 0) break;
+                    skipped += n;
+                }
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+                String s = out.toString("UTF-8");
+                if (skip > 0) {
+                    int nl = s.indexOf('\n');
+                    if (nl >= 0) s = s.substring(nl + 1);
+                }
+                return s;
+            } finally { in.close(); }
+        } catch (Exception e) { return ""; }
+    }
+
     public synchronized void clear() {
         try { new FileOutputStream(file).close(); } catch (Exception ignored) {}
         try { new FileOutputStream(eventsFile).close(); } catch (Exception ignored) {}

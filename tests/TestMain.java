@@ -2,6 +2,7 @@ import com.jon.edroid.json.Json;
 import com.jon.edroid.model.*;
 import com.jon.edroid.net.*;
 import com.jon.edroid.store.LogExport;
+import com.jon.edroid.store.LogViewer;
 import com.jon.edroid.store.LogStore;
 import com.jon.edroid.store.BuildHistory;
 import com.jon.edroid.store.PatchStore;
@@ -319,6 +320,55 @@ public class TestMain {
                 Names.canonicalReplacementTarget("notes (2026).txt"));
         eq("R23 replacement target no extension", "Makefile",
                 Names.canonicalReplacementTarget("Makefile (2)"));
+
+        System.out.println("== Structured log viewer + build lock (R24) ==");
+        String jsonl = "{\"schema\":\"edroid.log/1\",\"type\":\"header\","
+                + "\"exported_at\":\"2026-12-22T00:21:59.305+02:00\","
+                + "\"app\":{\"name\":\"eDroid\",\"version\":\"1.0.5\"},"
+                + "\"device\":{\"manufacturer\":\"realme\",\"model\":\"RMX3741\",\"android\":\"15\"}}\n"
+                + "{\"type\":\"event\",\"ts\":\"2026-12-21T23:57:27.839+02:00\",\"seq\":11,"
+                + "\"session\":\"f0713de9\",\"level\":\"info\",\"cat\":\"build\","
+                + "\"msg\":\"build started: grayjay zip sha 58ac5221\"}\n"
+                + "{\"type\":\"event\",\"ts\":\"2026-12-22T00:07:11.113+02:00\",\"seq\":13,"
+                + "\"session\":\"dc8433dd\",\"level\":\"error\",\"cat\":\"termux\","
+                + "\"msg\":\"job grayjay-1 exit=1 BUILD FAILED\","
+                + "\"data\":{\"job\":\"grayjay-1\",\"exit_code\":1}}\n"
+                + "not json noise\n"
+                + "{\"type\":\"footer\",\"events\":2,\"errors\":1}\n";
+        LogViewer.Parsed lp = LogViewer.parse(jsonl);
+        check("R24 detects edroid log", lp.looksLikeEdroidLog);
+        eq("R24 parses events only", 2, lp.events.size());
+        eq("R24 counts errors", 1, lp.errors);
+        eq("R24 human time", "2026-12-22 00:07:11", lp.events.get(1).humanTime());
+        eq("R24 clock time", "00:07:11", lp.events.get(1).clockTime());
+        check("R24 header summary", LogViewer.headerSummary(lp.header)
+                .contains("eDroid v1.0.5")
+                && LogViewer.headerSummary(lp.header).contains("RMX3741"));
+        eq("R24 filter errors", 1,
+                LogViewer.filter(lp.events, "errors", "").size());
+        eq("R24 filter builds newest first", "dc8433dd",
+                LogViewer.filter(lp.events, "builds", "").get(0).session);
+        eq("R24 search msg", 1,
+                LogViewer.filter(lp.events, "all", "58ac5221").size());
+        eq("R24 search data", 1,
+                LogViewer.filter(lp.events, "all", "exit_code").size());
+        check("R24 pretty data", lp.events.get(1).prettyData()
+                .contains("exit_code: 1"));
+        check("R24 copy text human", lp.events.get(1).copyText()
+                .startsWith("2026-12-22 00:07:11 [error] [termux]"));
+        check("R24 plain text not edroid log",
+                !LogViewer.parse("BUILD FAILED\nplain").looksLikeEdroidLog);
+        String r24Script = BuildScripts.zipBuild("grayjay-pitch-phone.zip",
+                "grayjay-pitch-phone", "assembleDebug", "balanced", "");
+        check("R24 wrapper takes flock lock", r24Script.contains("flock -n 9"));
+        check("R24 lock before unzip",
+                r24Script.indexOf("flock -n 9") < r24Script.indexOf("unzip -q -o"));
+        check("R24 lock exit 75 message", r24Script.contains("exit 75")
+                && r24Script.contains("already running in Termux"));
+        check("R24 manifest check present",
+                r24Script.contains("grayjay-build-manifest.txt")
+                && r24Script.contains("does not match this zip"));
+        check("R24 ffmpeg preserved still", r24Script.contains("ffmpeg-kit.aar.bak"));
 
         System.out.println("== DiffUtil + PatchStore (R20) ==");
         String diff = DiffUtil.unified("a\nb\nc\n", "a\nB\nc\nd\n", "old", "new");

@@ -27,8 +27,8 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.6";
-    static final int VERSION_CODE = 7;
+    static final String VERSION = "1.0.7";
+    static final int VERSION_CODE = 8;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -84,6 +84,11 @@ public class MainActivity extends Activity {
     private final Map<String, List<Github.Release>> releasesCache =
             new HashMap<String, List<Github.Release>>();
     private String expandedRepo = "";
+    // R24 structured log viewer state
+    private String logFilter = "all";
+    private String logQuery = "";
+    private final java.util.Set<String> expandedLogKeys =
+            new java.util.HashSet<String>();
 
     // ---------- lifecycle ----------
 
@@ -531,14 +536,237 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null).show();
     }
 
-    private void showText(String title, String text) {
-        TextView t = tv(text, 12, false, 0xFFEEEEEE);
-        t.setTypeface(Typeface.MONOSPACE);
-        t.setPadding(dp(12), dp(8), dp(12), dp(8));
+    private void copyToClipboard(String label, String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            status("Copied to clipboard.");
+        } catch (Exception e) { status("Copy failed: " + e.getMessage()); }
+    }
+
+    /** R24: full-screen readable detail sheet replacing raw-text
+     *  AlertDialogs. Wraps text, scrolls vertically only, Copy + Close. */
+    private Dialog detailSheet(String title, View body, final String copyText) {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(COL_BG);
+        root.setPadding(dp(16), dp(14), dp(16), dp(10));
+        TextView head = tv(title, 18, true, COL_TEXT);
+        head.setPadding(0, 0, 0, dp(8));
+        root.addView(head);
         ScrollView sv = new ScrollView(this);
-        sv.addView(t);
-        new AlertDialog.Builder(this).setTitle(title).setView(sv)
-                .setPositiveButton("Close", null).show();
+        sv.setFillViewport(true);
+        sv.addView(body);
+        root.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        final Dialog dialog = new Dialog(this);
+        LinearLayout actions = buttonRow(
+                btn("Copy", new View.OnClickListener() {
+                    public void onClick(View v) {
+                        copyToClipboard("eDroid", copyText == null ? "" : copyText);
+                    }
+                }),
+                btn("Close", new View.OnClickListener() {
+                    public void onClick(View v) { dialog.dismiss(); }
+                }));
+        root.addView(actions);
+        dialog.setContentView(root);
+        if (dialog.getWindow() != null)
+            dialog.getWindow().setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+        dialog.show();
+        return dialog;
+    }
+
+    private TextView wrapText(String text, int sp, int color) {
+        TextView t = tv(text == null ? "" : text, sp, false, color);
+        t.setTextIsSelectable(true);
+        t.setLineSpacing(0, 1.15f);
+        return t;
+    }
+
+    /** Label/value rows card for structured details (R24). */
+    private LinearLayout detailRows(String[][] rows) {
+        LinearLayout c = card();
+        for (String[] r : rows) {
+            if (r[1] == null || r[1].isEmpty()) continue;
+            TextView label = tv(r[0], 11, true, COL_MUTED);
+            c.addView(label);
+            TextView value = wrapText(r[1], 14, COL_TEXT);
+            value.setPadding(0, 0, 0, dp(8));
+            c.addView(value);
+        }
+        return c;
+    }
+
+    private void showText(String title, String text) {
+        // R24: an edroid.log/1 file opens as a structured timeline,
+        // never as raw JSONL (Jon screenshot 2026-12-22).
+        LogViewer.Parsed parsed = LogViewer.parse(text);
+        if (parsed.looksLikeEdroidLog && !parsed.events.isEmpty()) {
+            showLogTimeline(title, parsed, text);
+            return;
+        }
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        String excerpt = BuildHistory.excerptFor(text == null ? "" : text);
+        if (text != null && text.contains("FAILURE:")
+                && excerpt.length() < text.length()) {
+            body.addView(tv("Root cause first", 13, true, COL_ACCENT));
+            LinearLayout c = card();
+            c.addView(wrapText(excerpt, 12, COL_TEXT));
+            body.addView(c);
+            body.addView(tv("Full text", 13, true, COL_ACCENT));
+        }
+        LinearLayout c2 = card();
+        TextView t = wrapText(text, 12, COL_TEXT);
+        t.setTypeface(Typeface.MONOSPACE);
+        c2.addView(t);
+        body.addView(c2);
+        detailSheet(title, body, text);
+    }
+
+    /** R24 structured log timeline (also used for picked .jsonl files). */
+    private void showLogTimeline(String title, final LogViewer.Parsed parsed,
+                                 final String rawText) {
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        final String[] filter = {"all"};
+        final String[] query = {""};
+        String summary = LogViewer.headerSummary(parsed.header);
+        if (!summary.isEmpty()) body.addView(wrapText(summary, 13, COL_MUTED));
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        final Runnable[] renderRef = new Runnable[1];
+        final Runnable render = new Runnable() { public void run() {
+            list.removeAllViews();
+            addLogCards(list, parsed.events, filter[0], query[0], renderRef[0]);
+        }};
+        renderRef[0] = render;
+        body.addView(logFilterRow(filter, query, render));
+        body.addView(list);
+        body.addView(buttonRow(btn("Raw JSONL (on demand)",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        LinearLayout b = new LinearLayout(MainActivity.this);
+                        b.setOrientation(LinearLayout.VERTICAL);
+                        LinearLayout c = card();
+                        TextView t = wrapText(rawText, 11, COL_TEXT);
+                        t.setTypeface(Typeface.MONOSPACE);
+                        c.addView(t); b.addView(c);
+                        detailSheet("Raw JSONL", b, rawText);
+                    }
+                })));
+        render.run();
+        detailSheet(title, body, rawText);
+    }
+
+    private LinearLayout logFilterRow(final String[] filter,
+                                      final String[] query,
+                                      final Runnable render) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        final Button[] chips = new Button[3];
+        final String[] names = {"all", "errors", "builds"};
+        final String[] labels = {"All", "Errors", "Builds"};
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            chips[i] = btn(labels[i], new View.OnClickListener() {
+                public void onClick(View v) {
+                    filter[0] = names[idx];
+                    for (int j = 0; j < 3; j++)
+                        stylePill(chips[j], j == idx);
+                    render.run();
+                }
+            });
+            stylePill(chips[i], names[i].equals(filter[0]));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+            row.addView(chips[i], lp);
+        }
+        box.addView(row);
+        final EditText search = input("Search log…", query[0], false);
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                query[0] = s.toString();
+                render.run();
+            }
+            public void afterTextChanged(android.text.Editable s) {}
+        });
+        box.addView(search);
+        return box;
+    }
+
+    /** Timeline cards grouped by session, newest first (R24). */
+    private void addLogCards(LinearLayout list,
+                             List<LogViewer.Event> events,
+                             String filter, String query,
+                             final Runnable rerender) {
+        List<LogViewer.Event> shown = LogViewer.filter(events, filter, query);
+        if (shown.isEmpty()) {
+            list.addView(wrapText("No log events match.", 13, COL_MUTED));
+            return;
+        }
+        String lastSession = null;
+        int count = 0;
+        for (final LogViewer.Event e : shown) {
+            if (++count > 300) {
+                list.addView(wrapText("…older events hidden (300 shown). "
+                        + "Use search/filter or export for the full log.",
+                        12, COL_MUTED));
+                break;
+            }
+            if (!e.session.equals(lastSession)) {
+                lastSession = e.session;
+                list.addView(tv("Session " + e.session + " · "
+                        + e.humanTime().substring(0,
+                                Math.min(10, e.humanTime().length())),
+                        12, true, COL_ACCENT));
+            }
+            LinearLayout c = card();
+            int chipColor = e.isError() ? 0xFFEF9A9A
+                    : e.isBuild() ? 0xFF90CAF9 : COL_MUTED;
+            c.addView(tv(e.clockTime() + "  ·  " + e.level.toUpperCase()
+                    + "  ·  " + e.cat, 11, true, chipColor));
+            c.addView(wrapText(e.msg, 14, COL_TEXT));
+            final boolean expanded = expandedLogKeys.contains(e.key());
+            if (expanded) {
+                String d = e.prettyData();
+                if (!d.isEmpty()) {
+                    TextView dv = wrapText(d, 12, COL_MUTED);
+                    dv.setTypeface(Typeface.MONOSPACE);
+                    c.addView(dv);
+                }
+                c.addView(buttonRow(
+                        btn("Copy event", new View.OnClickListener() {
+                            public void onClick(View v) {
+                                copyToClipboard("eDroid log event", e.copyText());
+                            }
+                        }),
+                        btn("Raw JSON", new View.OnClickListener() {
+                            public void onClick(View v) {
+                                copyToClipboard("eDroid log event JSON", e.raw);
+                            }
+                        })));
+            } else {
+                c.addView(tv("Tap to expand", 11, false, COL_MUTED));
+            }
+            c.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (expandedLogKeys.contains(e.key()))
+                        expandedLogKeys.remove(e.key());
+                    else expandedLogKeys.add(e.key());
+                    if (rerender != null) rerender.run();
+                }
+            });
+            list.addView(c);
+        }
     }
 
     // ---------- Library tab ----------
@@ -1417,17 +1645,37 @@ public class MainActivity extends Activity {
     }
 
     private void showHistoryDetail(final BuildHistory.Entry e) {
-        TextView t = tv(formatHistoryDetail(e), 13, false, COL_TEXT);
-        t.setTypeface(Typeface.MONOSPACE);
-        t.setTextIsSelectable(true);
-        t.setPadding(dp(16), dp(10), dp(16), dp(10));
-        ScrollView sv = new ScrollView(this);
-        sv.addView(t);
-        detailLiveView = t;
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        final TextView live = wrapText("", 13, COL_ACCENT);
+        body.addView(live);
+        body.addView(detailRows(new String[][]{
+            {"Status", e.status + (!e.isRunning() && e.exitCode != -999
+                    ? " (exit " + e.exitCode + ")" : "")},
+            {"Started", date(e.startedAt)},
+            {"Finished", e.finishedAt > e.startedAt ? date(e.finishedAt) : ""},
+            {e.isRunning() ? "Elapsed" : "Duration",
+                    Names.humanDuration(e.durationMs())},
+            {e.isRunning() ? "Current step" : "Last step", e.currentStep},
+            {"Compute", e.computeProfile},
+            {"Zip sha256", e.zipSha256},
+            {"build-on-phone.sh sha256", e.scriptSha256},
+            {"APK", e.apkPath},
+            {"Log", e.logPath},
+        }));
+        if (!e.excerpt.isEmpty()) {
+            body.addView(tv(e.isRunning() ? "Output so far"
+                    : "Output — root cause first", 13, true, COL_ACCENT));
+            LinearLayout c = card();
+            TextView t = wrapText(e.excerpt, 12, COL_TEXT);
+            t.setTypeface(Typeface.MONOSPACE);
+            c.addView(t);
+            body.addView(c);
+        }
+        detailLiveView = live;
         detailEntryId = e.id;
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Build: " + e.name).setView(sv)
-                .setPositiveButton("Close", null).create();
+        Dialog dialog = detailSheet("Build: " + e.name, body,
+                formatHistoryDetail(e));
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
             public void onDismiss(DialogInterface d) {
                 if (e.id.equals(detailEntryId)) {
@@ -1436,7 +1684,6 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        dialog.show();
     }
 
     /** Once-a-second refresh of elapsed/step text (no screen rebuild). */
@@ -1452,7 +1699,8 @@ public class MainActivity extends Activity {
         }
         if (detailLiveView != null && !detailEntryId.isEmpty()) {
             BuildHistory.Entry e = buildHistory.find(detailEntryId);
-            if (e != null) detailLiveView.setText(formatHistoryDetail(e));
+            if (e != null) detailLiveView.setText(stepText(e) + " · "
+                    + Names.humanDuration(e.durationMs()));
         }
     }
 
@@ -1648,46 +1896,47 @@ public class MainActivity extends Activity {
                 editor.setMinLines(20);
                 HorizontalScrollView hsv = new HorizontalScrollView(MainActivity.this);
                 hsv.addView(editor);
-                ScrollView sv = new ScrollView(MainActivity.this);
-                sv.addView(hsv);
-                new AlertDialog.Builder(MainActivity.this)
-                        .setTitle("build-on-phone.sh — " + z.name
-                                + (override != null ? " (edited)" : " (original)"))
-                        .setView(sv)
-                        .setNegativeButton("Cancel", null)
-                        .setNeutralButton("Diff vs original",
-                                new DialogInterface.OnClickListener() {
-                                    public void onClick(DialogInterface d, int w) {
-                                        showDiff("build-on-phone.sh diff",
-                                                DiffUtil.unified(
-                                                        original == null ? "" : original,
-                                                        editor.getText().toString(),
-                                                        "original (zip)",
-                                                        "edited"));
-                                    }
-                                })
-                        .setPositiveButton("Save edit",
-                                new DialogInterface.OnClickListener() {
-                                    public void onClick(DialogInterface d, int w) {
-                                        final String content = editor.getText().toString();
-                                        String check = DiffUtil.basicShellCheck(content);
-                                        if (check != null) {
-                                            status("Syntax check: " + check + " — not saved.");
-                                            return;
-                                        }
-                                        bg(new Task() { public void run() throws Exception {
-                                            PatchStore.Item item = patchStore
-                                                    .saveScriptOverride(job,
-                                                            "build-on-phone.sh", content);
-                                            log("patches", "script edited for " + z.name
-                                                    + " sha " + Names.shortSha(item.sha256));
-                                        }}, new Runnable() { public void run() {
-                                            status("Script edit saved (backup kept). "
-                                                    + "bash -n runs in Termux at build.");
-                                            refresh();
-                                        }});
-                                    }
-                                }).show();
+                // R24: full-screen editor sheet, not a cramped dialog.
+                LinearLayout body = new LinearLayout(MainActivity.this);
+                body.setOrientation(LinearLayout.VERTICAL);
+                body.addView(hsv);
+                final Dialog dialog = detailSheet(
+                        "build-on-phone.sh — " + z.name
+                                + (override != null ? " (edited)" : " (original)"),
+                        body, override != null ? override : original);
+                LinearLayout actions = buttonRow(
+                        btn("Diff vs original", new View.OnClickListener() {
+                            public void onClick(View v) {
+                                showDiff("build-on-phone.sh diff",
+                                        DiffUtil.unified(
+                                                original == null ? "" : original,
+                                                editor.getText().toString(),
+                                                "original (zip)", "edited"));
+                            }
+                        }),
+                        btn("Save edit", new View.OnClickListener() {
+                            public void onClick(View v) {
+                                final String content = editor.getText().toString();
+                                String check = DiffUtil.basicShellCheck(content);
+                                if (check != null) {
+                                    status("Syntax check: " + check + " — not saved.");
+                                    return;
+                                }
+                                dialog.dismiss();
+                                bg(new Task() { public void run() throws Exception {
+                                    PatchStore.Item item = patchStore
+                                            .saveScriptOverride(job,
+                                                    "build-on-phone.sh", content);
+                                    log("patches", "script edited for " + z.name
+                                            + " sha " + Names.shortSha(item.sha256));
+                                }}, new Runnable() { public void run() {
+                                    status("Script edit saved (backup kept). "
+                                            + "bash -n runs in Termux at build.");
+                                    refresh();
+                                }});
+                            }
+                        }));
+                body.addView(actions);
             }});
         }}, null);
     }
@@ -1728,10 +1977,10 @@ public class MainActivity extends Activity {
         t.setPadding(dp(12), dp(8), dp(12), dp(8));
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.addView(t);
-        ScrollView sv = new ScrollView(this);
-        sv.addView(hsv);
-        new AlertDialog.Builder(this).setTitle(title).setView(sv)
-                .setPositiveButton("Close", null).show();
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(hsv);
+        detailSheet(title, body, diff);
     }
 
     private void buildZip(final ZipStore.ZipEntry z) {
@@ -1900,14 +2149,40 @@ public class MainActivity extends Activity {
                 btn("Build logs in output folder", new View.OnClickListener() {
                     public void onClick(View v) { listBuildLogs(); }
                 })));
-        root.addView(tv("App log (newest at bottom; Termux build logs are in "
+        root.addView(tv("App log timeline (newest first; tap a card to "
+                + "expand/copy. Termux build logs are in "
                 + "Downloads/ApkManager/logs):", 12, false, 0xFFAAAAAA));
-        LinearLayout c = card();
-        TextView logView = tv(LogStore.get() == null ? "" : LogStore.get().tail(65536),
-                11, false, 0xFFDDDDDD);
-        logView.setTypeface(Typeface.MONOSPACE);
-        c.addView(logView);
-        root.addView(c);
+        final String[] filter = {logFilter};
+        final String[] query = {logQuery};
+        final LogViewer.Parsed parsed = LogViewer.parse(
+                LogStore.get() == null ? "" : LogStore.get().eventsText(262144));
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        final Runnable[] renderRef = new Runnable[1];
+        final Runnable render = new Runnable() { public void run() {
+            logFilter = filter[0]; logQuery = query[0];
+            list.removeAllViews();
+            addLogCards(list, parsed.events, filter[0], query[0], renderRef[0]);
+        }};
+        renderRef[0] = render;
+        root.addView(logFilterRow(filter, query, render));
+        root.addView(list);
+        root.addView(buttonRow(btn("Raw log text (on demand)",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        LinearLayout b = new LinearLayout(MainActivity.this);
+                        b.setOrientation(LinearLayout.VERTICAL);
+                        LinearLayout c = card();
+                        TextView t = wrapText(LogStore.get() == null ? ""
+                                : LogStore.get().tail(65536), 11, COL_TEXT);
+                        t.setTypeface(Typeface.MONOSPACE);
+                        c.addView(t); b.addView(c);
+                        detailSheet("Raw app log", b,
+                                LogStore.get() == null ? ""
+                                        : LogStore.get().tail(65536));
+                    }
+                })));
+        render.run();
     }
 
     /** Builds the edroid.log/1 JSONL bundle, copies it to

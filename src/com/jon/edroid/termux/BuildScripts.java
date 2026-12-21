@@ -48,6 +48,54 @@ public final class BuildScripts {
             + "edroid_step \"Starting\"\n";
     }
 
+    /** R24: per-job build lock inside Termux. eDroid single-flight
+     *  (R23.1) cannot see builds started by a previous eDroid version
+     *  or manually; the lock can. flock auto-releases on process
+     *  death; mkdir fallback for systems without flock. Exit 75. */
+    static String jobLock() {
+        return "mkdir -p \"$HOME/edroid-builds\"\n"
+            + "LOCK=\"$HOME/edroid-builds/$JOB.lock\"\n"
+            + "if command -v flock >/dev/null 2>&1; then\n"
+            + "  exec 9>\"$LOCK\"\n"
+            + "  if ! flock -n 9; then\n"
+            + "    echo \"ERROR: another '$JOB' build is already running in Termux (lock: $LOCK).\"\n"
+            + "    echo \"Wait for it to finish; do not extract/build over a running tree.\"\n"
+            + "    exit 75\n"
+            + "  fi\n"
+            + "  echo \"build lock acquired: $LOCK (pid $$)\"\n"
+            + "elif ! mkdir \"$LOCK.d\" 2>/dev/null; then\n"
+            + "  echo \"ERROR: another '$JOB' build may be running (lock dir: $LOCK.d).\"\n"
+            + "  echo \"If no build is running, remove it: rmdir $LOCK.d\"\n"
+            + "  exit 75\n"
+            + "else\n"
+            + "  trap 'rmdir \"$LOCK.d\" 2>/dev/null || true' EXIT\n"
+            + "  echo \"build lock acquired: $LOCK.d (pid $$)\"\n"
+            + "fi\n";
+    }
+
+    /** R24: if the zip ships grayjay-build-manifest.txt, the effective
+     *  build-on-phone.sh (after overrides/replacements) must match it.
+     *  Catches pairing a newer script with an older zip (job-1:
+     *  v0.7 script over v0.6 tree) before Gradle starts. */
+    static String manifestCheck() {
+        return "if [ -f ./grayjay-build-manifest.txt ] && [ -f ./build-on-phone.sh ]; then\n"
+            + "  MANIFEST_VERSION=$(sed -n 's/^package_version=//p' ./grayjay-build-manifest.txt | head -1)\n"
+            + "  MANIFEST_SHA=$(sed -n 's/^script_sha256=//p' ./grayjay-build-manifest.txt | head -1)\n"
+            + "  ACTUAL_SHA=$(sha256sum ./build-on-phone.sh | cut -d' ' -f1)\n"
+            + "  echo \"build manifest: package $MANIFEST_VERSION, script sha256 $MANIFEST_SHA\"\n"
+            + "  if [ -n \"$MANIFEST_SHA\" ] && [ \"$MANIFEST_SHA\" != \"$ACTUAL_SHA\" ]"
+            + " && [ \"${EDROID_ALLOW_SCRIPT_MISMATCH:-0}\" != \"1\" ]; then\n"
+            + "    echo \"ERROR: build-on-phone.sh does not match this zip's manifest.\"\n"
+            + "    echo \"  manifest script: $MANIFEST_SHA\"\n"
+            + "    echo \"  actual script:   $ACTUAL_SHA\"\n"
+            + "    echo \"A replacement/override script from another version is probably applied.\"\n"
+            + "    echo \"Remove it in eDroid (Build tab, patches) or import the matching zip.\"\n"
+            + "    echo \"Override only if you know why: EDROID_ALLOW_SCRIPT_MISMATCH=1\"\n"
+            + "    exit 4\n"
+            + "  fi\n"
+            + "fi\n";
+    }
+
     private static String footer() {
         return "RC=${PIPESTATUS[0]}\n"
             + "echo \"\"\n"
@@ -152,7 +200,8 @@ public final class BuildScripts {
 
     public static String gitBuild(String gitUrl, String gradleTask, String profile) {
         String name = Names.jobName(gitUrl);
-        String body = "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
+        String body = jobLock()
+            + "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
             + "if [ -d \"$DIR/.git\" ]; then\n"
             + "  edroid_step \"Updating repo\"\n"
             + "  echo \"updating $DIR\"\n"
@@ -242,6 +291,7 @@ public final class BuildScripts {
         String body = "ZIP=\"$HOME/storage/downloads/ApkManager/zips/" + Names.sanitize(zipName) + "\"\n"
             + "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
             + "[ -f \"$ZIP\" ] || { echo \"ERROR: zip not found: $ZIP\"; exit 2; }\n"
+            + jobLock()
             + "mkdir -p \"$DIR\"\n"
             + "edroid_step \"Hashing zip\"\n"
             + "ZIP_SHA=$(sha256sum \"$ZIP\" | cut -d' ' -f1)\n"
@@ -267,6 +317,7 @@ public final class BuildScripts {
             + "cd \"$DIR\"\n"
             + (applyStep == null ? "" : applyStep)
             + "[ -f ./build-on-phone.sh ] && echo \"build-on-phone.sh sha256: $(sha256sum ./build-on-phone.sh | cut -d' ' -f1)\" || true\n"
+            + manifestCheck()
             + "edroid_step \"Building\"\n"
             + buildStep(gradleTask);
         return wrap(name, body, profile);

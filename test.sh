@@ -16,6 +16,7 @@ export JAVA_TOOL_OPTIONS="-Xmx512m"
   src/com/jon/edroid/net/GithubClient.java \
   src/com/jon/edroid/store/LogStore.java \
   src/com/jon/edroid/store/LogExport.java \
+  src/com/jon/edroid/store/LogViewer.java \
   src/com/jon/edroid/store/BuildHistory.java \
   src/com/jon/edroid/store/PatchStore.java \
   src/com/jon/edroid/store/ZipStore.java \
