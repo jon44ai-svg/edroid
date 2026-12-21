@@ -17,6 +17,9 @@ public class Settings {
     public String gradleTask() { return p.getString("gradleTask", "assembleDebug"); }
     public void setGradleTask(String v) { p.edit().putString("gradleTask", v).apply(); }
 
+    public String computeProfile() { return p.getString("computeProfile", "balanced"); }
+    public void setComputeProfile(String v) { p.edit().putString("computeProfile", v).apply(); }
+
     public String buildFolderUri() { return p.getString("buildFolderUri", ""); }
     public void setBuildFolderUri(String v) { p.edit().putString("buildFolderUri", v).apply(); }
 }

@@ -3,6 +3,8 @@ import com.jon.edroid.model.*;
 import com.jon.edroid.net.*;
 import com.jon.edroid.store.LogExport;
 import com.jon.edroid.store.LogStore;
+import com.jon.edroid.store.BuildHistory;
+import com.jon.edroid.store.PatchStore;
 import com.jon.edroid.termux.BuildScripts;
 import java.io.*;
 import java.util.*;
@@ -53,6 +55,64 @@ public class TestMain {
                 Json.write(new LinkedHashMap<String, Object>() {{
                     put("k", "v\"q"); put("n", 42L);
                 }}));
+
+        System.out.println("== BuildHistory + compute profile ==");
+        File histFile = File.createTempFile("edroid-history", ".json");
+        histFile.delete();
+        BuildHistory hist = new BuildHistory(histFile);
+        hist.start("job-1", "grayjay-pitch-phone", "abc123", "eco");
+        BuildHistory.Entry done = hist.finish("job-1", 0,
+                "zip sha256: abc\nbuild-on-phone.sh sha256: deadbeef\n"
+                + "APK also at: /home/u/grayjay.apk and /dl/grayjay.apk\n"
+                + "log saved: /dl/logs/job.log\nBUILD OK");
+        check("history success", done != null && "success".equals(done.status));
+        eq("history script sha", "deadbeef", done.scriptSha256);
+        eq("history log path", "/dl/logs/job.log", done.logPath);
+        eq("history profile", "eco", done.computeProfile);
+        hist.start("job-2", "other", "", "max");
+        BuildHistory reloaded = new BuildHistory(histFile);
+        eq("history persisted", 2, reloaded.list().size());
+        eq("history interrupted marked", 1, reloaded.markInterrupted());
+        eq("history newest first", "job-2", reloaded.list().get(0).id);
+        check("compute env eco", BuildScripts.computeEnv("eco")
+                .contains("GRAYJAY_BUILD_PROFILE=eco"));
+        check("compute env invalid->balanced", BuildScripts.computeEnv("turbo")
+                .contains("GRAYJAY_BUILD_PROFILE=balanced"));
+        String zipScript = BuildScripts.zipBuild("grayjay-pitch-phone.zip",
+                "grayjay-pitch-phone", "assembleDebug", "max");
+        check("zip script hash-skip", zipScript.contains("cached extraction, skipping unzip"));
+        check("zip script no rm -rf dir", !zipScript.contains("rm -rf \"$DIR\""));
+        check("zip script preserves ffmpeg", zipScript.contains("preserved real ffmpeg-kit.aar"));
+        check("zip script profile env", zipScript.contains("GRAYJAY_BUILD_PROFILE=max"));
+
+        System.out.println("== DiffUtil + PatchStore (R20) ==");
+        String diff = DiffUtil.unified("a\nb\nc\n", "a\nB\nc\nd\n", "old", "new");
+        check("diff headers", diff.contains("--- old") && diff.contains("+++ new"));
+        check("diff del/add", diff.contains("-b") && diff.contains("+B") && diff.contains("+d"));
+        check("diff identical", DiffUtil.unified("x\n", "x\n", "a", "b")
+                .contains("no differences"));
+        check("shell check ok", DiffUtil.basicShellCheck("echo 'hi'") == null);
+        check("shell check unbalanced", DiffUtil.basicShellCheck("echo 'hi") != null);
+        File patchDir = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-patch-test-" + System.currentTimeMillis());
+        PatchStore ps = new PatchStore(patchDir);
+        ps.saveScriptOverride("grayjay", "build-on-phone.sh", "echo v1\n");
+        eq("override read", "echo v1\n", ps.scriptOverride("grayjay", "build-on-phone.sh"));
+        ps.saveScriptOverride("grayjay", "build-on-phone.sh", "echo v2\n");
+        check("override backup kept", new File(ps.jobDir("grayjay"),
+                "override-build-on-phone.sh.bak").isFile());
+        ps.revertScriptOverride("grayjay", "build-on-phone.sh");
+        check("override reverted", ps.scriptOverride("grayjay", "build-on-phone.sh") == null);
+        PatchStore.Item up = ps.addUpload("grayjay", "patch", "fix.patch", "1",
+                new ByteArrayInputStream("--- a/x\n+++ b/x\n".getBytes("UTF-8")));
+        eq("patch listed", 1, ps.list("grayjay").size());
+        check("patch sha recorded", up.sha256.length() == 64);
+        String apply = BuildScripts.applyOverrides(java.util.Arrays.asList(
+                new String[]{"patch", up.fileName, "1", "fix.patch"},
+                new String[]{"replacement", "r.kt", "grayjay-pitch/File.kt", "File.kt"}));
+        check("apply patch dry-run", apply.contains("patch --dry-run -p1"));
+        check("apply patch backup", apply.contains("--backup --suffix=.edroid-bak"));
+        check("apply replacement backup", apply.contains("File.kt.edroid-bak"));
 
         System.out.println("== GitHub releases sample ==");
         String gh = "[{\"tag_name\":\"android-v0.3.0\",\"name\":\"Manimize\","

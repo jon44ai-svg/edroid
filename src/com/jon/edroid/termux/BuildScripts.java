@@ -1,6 +1,7 @@
 package com.jon.edroid.termux;
 
 import com.jon.edroid.model.Names;
+import java.util.List;
 
 /** Generates the bash scripts eDroid runs inside Termux. Pure string
  *  building (JVM-tested, incl. quoting). Every job: full log teed to
@@ -15,8 +16,22 @@ public final class BuildScripts {
         return "'" + (s == null ? "" : s).replace("'", "'\\''") + "'";
     }
 
+    /** R19 compute profile env passed to build-on-phone.sh. */
+    public static String computeEnv(String profile) {
+        String p = profile == null ? "balanced" : profile.trim().toLowerCase();
+        if (!p.equals("eco") && !p.equals("max")) p = "balanced";
+        return "export GRAYJAY_BUILD_PROFILE=" + p + "\n"
+            + "export EDROID_COMPUTE=" + p + "\n"
+            + "echo \"eDroid compute profile: " + p + "\"\n";
+    }
+
     private static String header(String job) {
+        return header(job, "balanced");
+    }
+
+    private static String header(String job, String profile) {
         return "set -o pipefail\n"
+            + computeEnv(profile)
             + "JOB=" + q(Names.sanitize(job)) + "\n"
             + "OUT=\"$HOME/storage/downloads/ApkManager\"\n"
             + "mkdir -p \"$OUT/apks\" \"$OUT/logs\" \"$OUT/zips\" \"$HOME/edroid-builds\"\n"
@@ -107,13 +122,21 @@ public final class BuildScripts {
     }
 
     private static String wrap(String job, String body) {
-        return header(job)
+        return wrap(job, body, "balanced");
+    }
+
+    private static String wrap(String job, String body, String profile) {
+        return header(job, profile)
             + "{\nset -e\n" + body + "} 2>&1 | tee \"$LOG\"\n"
             + footer();
     }
 
     /** Clone-or-pull a git repo into ~/edroid-builds/<name>, then build. */
     public static String gitBuild(String gitUrl, String gradleTask) {
+        return gitBuild(gitUrl, gradleTask, "balanced");
+    }
+
+    public static String gitBuild(String gitUrl, String gradleTask, String profile) {
         String name = Names.jobName(gitUrl);
         String body = "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
             + "if [ -d \"$DIR/.git\" ]; then\n"
@@ -125,7 +148,53 @@ public final class BuildScripts {
             + "fi\n"
             + "cd \"$DIR\"\n"
             + buildStep(gradleTask);
-        return wrap(name, body);
+        return wrap(name, body, profile);
+    }
+
+    /** R20: apply script overrides / replacements / patches staged in
+     *  Downloads/ApkManager/overrides. Each item: {kind, fileName,
+     *  targetPath, displayName}. Backups .edroid-bak; patches dry-run
+     *  first and abort the build on conflict (never half-apply). */
+    public static String applyOverrides(List<String[]> items) {
+        if (items == null || items.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("OVR=\"$HOME/storage/downloads/ApkManager/overrides\"\n");
+        sb.append("echo \"-- applying eDroid overrides/patches --\"\n");
+        for (String[] it : items) {
+            String kind = it[0], file = it[1], target = it[2], name = it[3];
+            if ("script-override".equals(kind)) {
+                sb.append("[ -f \"$OVR/").append(file).append("\" ] || { echo \"ERROR: override missing: ")
+                  .append(name).append("\"; exit 3; }\n");
+                sb.append("[ -f ").append(q(target)).append(" ] && cp ").append(q(target))
+                  .append(" ").append(q(target + ".edroid-bak")).append(" || true\n");
+                sb.append("cp \"$OVR/").append(file).append("\" ").append(q(target)).append("\n");
+                sb.append("echo \"applied script override: ").append(name)
+                  .append(" sha256: $(sha256sum ").append(q(target)).append(" | cut -d' ' -f1)\"\n");
+            } else if ("replacement".equals(kind)) {
+                sb.append("[ -f \"$OVR/").append(file).append("\" ] || { echo \"ERROR: replacement missing: ")
+                  .append(name).append("\"; exit 3; }\n");
+                sb.append("mkdir -p \"$(dirname ").append(q(target)).append(")\"\n");
+                sb.append("[ -f ").append(q(target)).append(" ] && cp ").append(q(target))
+                  .append(" ").append(q(target + ".edroid-bak")).append(" || true\n");
+                sb.append("cp \"$OVR/").append(file).append("\" ").append(q(target)).append("\n");
+                sb.append("echo \"applied replacement: ").append(name).append(" -> ")
+                  .append(target).append(" sha256: $(sha256sum ").append(q(target))
+                  .append(" | cut -d' ' -f1)\"\n");
+            } else if ("patch".equals(kind)) {
+                String strip = target == null || target.isEmpty() ? "1" : target;
+                sb.append("[ -f \"$OVR/").append(file).append("\" ] || { echo \"ERROR: patch missing: ")
+                  .append(name).append("\"; exit 3; }\n");
+                sb.append("echo \"patch dry-run: ").append(name).append(" (-p").append(strip).append(")\"\n");
+                sb.append("if patch --dry-run -p").append(strip).append(" < \"$OVR/").append(file)
+                  .append("\"; then\n");
+                sb.append("  patch -p").append(strip)
+                  .append(" --backup --suffix=.edroid-bak < \"$OVR/").append(file).append("\"\n");
+                sb.append("  echo \"applied patch: ").append(name).append("\"\n");
+                sb.append("else echo \"PATCH CONFLICT: ").append(name)
+                  .append(" does not apply cleanly; build aborted, nothing patched\"; exit 3; fi\n");
+            }
+        }
+        return sb.toString();
     }
 
     /** Unzip Downloads/ApkManager/zips/<zipName> into ~/edroid-builds/<name>, then build. */
@@ -136,17 +205,49 @@ public final class BuildScripts {
     /** zipFileName = actual file in Downloads/ApkManager/zips (may carry a
      *  unique prefix to avoid MediaStore renames); jobName names the build dir. */
     public static String zipBuild(String zipFileName, String jobName, String gradleTask) {
+        return zipBuild(zipFileName, jobName, gradleTask, "balanced");
+    }
+
+    public static String zipBuild(String zipFileName, String jobName, String gradleTask,
+                                  String profile) {
+        return zipBuild(zipFileName, jobName, gradleTask, profile, "");
+    }
+
+    public static String zipBuild(String zipFileName, String jobName, String gradleTask,
+                                  String profile, String applyStep) {
         String zipName = zipFileName;
         String name = Names.sanitize(jobName);
+        // R18: persistent build dir. Hash the staged zip; skip extraction
+        // when unchanged so project build cache survives. When changed,
+        // extract OVER the tree (never rm -rf) and preserve a real
+        // ffmpeg-kit.aar across the unzip (zip ships an LFS pointer).
         String body = "ZIP=\"$HOME/storage/downloads/ApkManager/zips/" + Names.sanitize(zipName) + "\"\n"
             + "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
             + "[ -f \"$ZIP\" ] || { echo \"ERROR: zip not found: $ZIP\"; exit 2; }\n"
-            + "echo \"unzipping $ZIP -> $DIR\"\n"
-            + "rm -rf \"$DIR\" && mkdir -p \"$DIR\"\n"
-            + "unzip -q -o \"$ZIP\" -d \"$DIR\"\n"
+            + "mkdir -p \"$DIR\"\n"
+            + "ZIP_SHA=$(sha256sum \"$ZIP\" | cut -d' ' -f1)\n"
+            + "echo \"zip sha256: $ZIP_SHA\"\n"
+            + "STAMP=\"$DIR/.edroid-zip.sha256\"\n"
+            + "if [ -f \"$STAMP\" ] && [ \"$(cat \"$STAMP\")\" = \"$ZIP_SHA\" ]"
+            + " && [ -f \"$DIR/build-on-phone.sh\" ]; then\n"
+            + "  echo \"zip unchanged: cached extraction, skipping unzip (build cache preserved)\"\n"
+            + "else\n"
+            + "  echo \"unzipping $ZIP -> $DIR (over existing tree, cache preserved)\"\n"
+            + "  FF=\"$(find \"$DIR\" -path '*app/aar/ffmpeg-kit.aar' -size +1M 2>/dev/null | head -1)\"\n"
+            + "  [ -n \"$FF\" ] && cp \"$FF\" \"$DIR/.ffmpeg-kit.aar.bak\" || true\n"
+            + "  unzip -q -o \"$ZIP\" -d \"$DIR\"\n"
+            + "  if [ -f \"$DIR/.ffmpeg-kit.aar.bak\" ]; then\n"
+            + "    FF2=\"$(find \"$DIR\" -path '*app/aar/ffmpeg-kit.aar' 2>/dev/null | head -1)\"\n"
+            + "    [ -n \"$FF2\" ] && cp \"$DIR/.ffmpeg-kit.aar.bak\" \"$FF2\""
+            + " && echo \"preserved real ffmpeg-kit.aar across unzip\"\n"
+            + "  fi\n"
+            + "  printf '%s' \"$ZIP_SHA\" > \"$STAMP\"\n"
+            + "fi\n"
             + "cd \"$DIR\"\n"
+            + (applyStep == null ? "" : applyStep)
+            + "[ -f ./build-on-phone.sh ] && echo \"build-on-phone.sh sha256: $(sha256sum ./build-on-phone.sh | cut -d' ' -f1)\" || true\n"
             + buildStep(gradleTask);
-        return wrap(name, body);
+        return wrap(name, body, profile);
     }
 
     /** Arbitrary command, logged the same way. */

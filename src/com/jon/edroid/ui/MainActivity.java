@@ -24,17 +24,22 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.2";
-    static final int VERSION_CODE = 3;
+    static final String VERSION = "1.0.3";
+    static final int VERSION_CODE = 4;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
     private static final int REQ_IMPORT_APK = 1, REQ_IMPORT_ZIP = 2,
-            REQ_FOLDER = 3, REQ_TERMUX_PERM = 4, REQ_IMPORT_LOG = 5;
+            REQ_FOLDER = 3, REQ_TERMUX_PERM = 4, REQ_IMPORT_LOG = 5,
+            REQ_UPLOAD_REPLACEMENT = 6, REQ_UPLOAD_PATCH = 7;
 
     private com.jon.edroid.store.Settings settings;
     private Library library;
     private ZipStore zipStore;
+    private BuildHistory buildHistory;
+    private PatchStore patchStore;
+    private ZipStore.ZipEntry pendingUploadZip;
+    private final Map<String, String> pendingJobs = new HashMap<String, String>();
     private TermuxBridge termux;
     private final ExecutorService exec = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -62,6 +67,11 @@ public class MainActivity extends Activity {
         settings = new com.jon.edroid.store.Settings(this);
         library = new Library(this);
         zipStore = new ZipStore(this);
+        buildHistory = new BuildHistory(new File(getFilesDir(), "build-history.json"));
+        patchStore = new PatchStore(getFilesDir());
+        int interrupted = buildHistory.markInterrupted();
+        if (interrupted > 0)
+            log("build", interrupted + " previous build(s) marked interrupted (no result reported)");
         termux = new TermuxBridge(this, new TermuxBridge.Callback() {
             public void onResult(String jobId, int exitCode, String stdout,
                                  String stderr, String error) {
@@ -76,6 +86,24 @@ public class MainActivity extends Activity {
                         "job " + jobId + " exit=" + exitCode
                         + (error == null || error.isEmpty() ? "" : " error=" + error)
                         + "\n" + tail, d);
+                BuildHistory.Entry finished = buildHistory.finish(jobId, exitCode,
+                        (stdout == null ? "" : stdout) + "\n" + (stderr == null ? "" : stderr));
+                if (finished != null && LogStore.get() != null) {
+                    Map<String, Object> hd = new LinkedHashMap<String, Object>();
+                    hd.put("name", finished.name);
+                    hd.put("status", finished.status);
+                    hd.put("exit_code", (long) finished.exitCode);
+                    hd.put("duration_ms", finished.durationMs());
+                    hd.put("compute_profile", finished.computeProfile);
+                    hd.put("zip_sha256", finished.zipSha256);
+                    hd.put("script_sha256", finished.scriptSha256);
+                    hd.put("log_path", finished.logPath);
+                    LogStore.get().log(exitCode == 0 ? "info" : "error", "build-history",
+                            "build " + finished.name + " " + finished.status
+                            + " exit=" + finished.exitCode
+                            + " duration=" + (finished.durationMs() / 1000) + "s"
+                            + " profile=" + finished.computeProfile, hd);
+                }
                 final String msg = exitCode == 0
                         ? "Termux job finished OK: " + jobId
                         : "Termux job " + jobId + " exit " + exitCode
@@ -780,11 +808,20 @@ public class MainActivity extends Activity {
     // ---------- Build tab ----------
 
     private void runTermuxJob(String label, String script) {
+        runTermuxJob(label, script, "");
+    }
+
+    private void runTermuxJob(String label, String script, String zipSha256) {
         status("Sent to Termux: " + label + " (watch the Termux session)");
-        termux.run(label, script);
+        String jobId = termux.run(label, script);
+        buildHistory.start(jobId, label, zipSha256, settings.computeProfile());
+        log("build", "build started: " + label + " profile=" + settings.computeProfile()
+                + (zipSha256.isEmpty() ? "" : " zip sha " + Names.shortSha(zipSha256)));
     }
 
     private void buildBuildScreen(LinearLayout root) {
+        root.addView(computeCard());
+        root.addView(historyCard());
         LinearLayout st = card();
         st.addView(tv("Termux connection", 16, true, 0xFFFFFFFF));
         st.addView(tv("Termux: " + (termux.isInstalled() ? "installed " + termux.version() : "NOT installed")
@@ -821,7 +858,7 @@ public class MainActivity extends Activity {
                 if (url.isEmpty()) { status("Enter a git URL first."); return; }
                 settings.setGradleTask(taskInput.getText().toString().trim());
                 runTermuxJob(Names.jobName(url),
-                        BuildScripts.gitBuild(url, settings.gradleTask()));
+                        BuildScripts.gitBuild(url, settings.gradleTask(), settings.computeProfile()));
             }
         })));
         root.addView(git);
@@ -838,6 +875,7 @@ public class MainActivity extends Activity {
         }
         root.addView(zip);
 
+        root.addView(scriptPatchesCard());
         LinearLayout custom = card();
         custom.addView(tv("Custom Termux command", 16, true, 0xFFFFFFFF));
         final EditText cmdInput = input("e.g. cd ~/edroid-builds/edroid && ./build-on-phone.sh", "", true);
@@ -872,6 +910,255 @@ public class MainActivity extends Activity {
         root.addView(out);
     }
 
+    /** R19 compute choice: Eco / Balanced / Max, persisted, passed to
+     *  build-on-phone.sh via GRAYJAY_BUILD_PROFILE env. */
+    private LinearLayout computeCard() {
+        LinearLayout c = card();
+        c.addView(tv("Compute", 16, true, 0xFFFFFFFF));
+        c.addView(tv("Eco: lower heaps + nice (cooler, slower). Balanced: proven "
+                + "phone values (1 worker, Gradle 2 GB / Kotlin 4 GB, package 4 GB). "
+                + "Max: 2 workers + bigger heaps — OOM risk on 12 GB.",
+                12, false, 0xFFAAAAAA));
+        final String[] profiles = {"eco", "balanced", "max"};
+        final String[] labels = {"Eco", "Balanced", "Max"};
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < profiles.length; i++) {
+            final String profile = profiles[i];
+            Button b = btn((settings.computeProfile().equals(profile) ? "● " : "○ ")
+                    + labels[i], new View.OnClickListener() {
+                public void onClick(View v) {
+                    settings.setComputeProfile(profile);
+                    status("Compute profile: " + profile);
+                    refresh();
+                }
+            });
+            row.addView(b, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        c.addView(row);
+        return c;
+    }
+
+    /** R19 build history: previous builds, success/failure, tap for detail. */
+    private LinearLayout historyCard() {
+        LinearLayout c = card();
+        c.addView(tv("Build history", 16, true, 0xFFFFFFFF));
+        final List<BuildHistory.Entry> entries = buildHistory.list();
+        if (entries.isEmpty()) {
+            c.addView(tv("No builds yet. Builds you start here are recorded with "
+                    + "duration, compute profile and success/failure.",
+                    12, false, 0xFFAAAAAA));
+            return c;
+        }
+        int shown = 0;
+        for (final BuildHistory.Entry e : entries) {
+            if (++shown > 15) break;
+            String icon = "success".equals(e.status) ? "✓"
+                    : "failure".equals(e.status) ? "✗"
+                    : "running".equals(e.status) ? "…" : "?";
+            long secs = e.durationMs() / 1000;
+            String line = icon + " " + e.name + " · " + e.status
+                    + (e.exitCode != -999 && !"running".equals(e.status)
+                        ? " (exit " + e.exitCode + ")" : "")
+                    + " · " + date(e.startedAt)
+                    + (secs > 0 ? " · " + (secs / 60) + "m " + (secs % 60) + "s" : "")
+                    + " · " + e.computeProfile;
+            Button b = btn(line, new View.OnClickListener() {
+                public void onClick(View v) { showHistoryDetail(e); }
+            });
+            b.setGravity(Gravity.START);
+            c.addView(b);
+        }
+        if (entries.size() > 15)
+            c.addView(tv("…and " + (entries.size() - 15) + " older builds.",
+                    12, false, 0xFFAAAAAA));
+        c.addView(buttonRow(btn("Clear history", new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("Clear build history?", "Removes all recorded builds (logs stay).",
+                        new Runnable() { public void run() {
+                            buildHistory.clear();
+                            refresh();
+                        }});
+            }
+        })));
+        return c;
+    }
+
+    private void showHistoryDetail(final BuildHistory.Entry e) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(e.name).append("\n");
+        sb.append("Status: ").append(e.status)
+          .append(" (exit ").append(e.exitCode).append(")\n");
+        sb.append("Started: ").append(date(e.startedAt)).append("\n");
+        sb.append("Duration: ").append(e.durationMs() / 1000).append("s\n");
+        sb.append("Compute: ").append(e.computeProfile).append("\n");
+        if (!e.zipSha256.isEmpty()) sb.append("Zip sha256: ").append(e.zipSha256).append("\n");
+        if (!e.scriptSha256.isEmpty())
+            sb.append("build-on-phone.sh sha256: ").append(e.scriptSha256).append("\n");
+        if (!e.apkPath.isEmpty()) sb.append("APK: ").append(e.apkPath).append("\n");
+        if (!e.logPath.isEmpty()) sb.append("Log: ").append(e.logPath).append("\n");
+        if (!e.excerpt.isEmpty()) sb.append("\n--- output tail ---\n").append(e.excerpt);
+        showText("Build: " + e.name, sb.toString());
+    }
+
+    /** R20 script editing / replacements / patches / diffs per zip. */
+    private LinearLayout scriptPatchesCard() {
+        LinearLayout c = card();
+        c.addView(tv("Script, replacements & patches", 16, true, 0xFFFFFFFF));
+        c.addView(tv("Edit build-on-phone.sh, upload replacement files or unified "
+                + "patches, view diffs. Applied on build with backups; never "
+                + "silently overwritten by re-import.", 12, false, 0xFFAAAAAA));
+        if (zips.isEmpty()) {
+            c.addView(tv("Import a zip first (Zips tab).", 12, false, 0xFFAAAAAA));
+            return c;
+        }
+        for (final ZipStore.ZipEntry z : zips) {
+            final String job = Names.jobName(z.name);
+            c.addView(tv(z.name, 14, true, 0xFFA5D6A7));
+            c.addView(buttonRow(
+                    btn("Edit build-on-phone.sh", new View.OnClickListener() {
+                        public void onClick(View v) { editScript(z); }
+                    }),
+                    btn("View diff", new View.OnClickListener() {
+                        public void onClick(View v) { showScriptDiff(z); }
+                    })));
+            c.addView(buttonRow(
+                    btn("Upload replacement…", new View.OnClickListener() {
+                        public void onClick(View v) {
+                            pendingUploadZip = z;
+                            pickFile(REQ_UPLOAD_REPLACEMENT, new String[]{"*/*"});
+                        }
+                    }),
+                    btn("Upload patch…", new View.OnClickListener() {
+                        public void onClick(View v) {
+                            pendingUploadZip = z;
+                            pickFile(REQ_UPLOAD_PATCH, new String[]{"*/*"});
+                        }
+                    })));
+            for (final PatchStore.Item item : patchStore.list(job)) {
+                c.addView(tv("• " + item.kind + ": " + item.name + " → "
+                        + item.targetPath + " · sha " + Names.shortSha(item.sha256)
+                        + " · " + date(item.addedAt), 12, false, 0xFFCCCCCC));
+                c.addView(buttonRow(btn("Remove " + item.name,
+                        new View.OnClickListener() {
+                            public void onClick(View v) {
+                                bg(new Task() { public void run() throws Exception {
+                                    patchStore.remove(job, item);
+                                    log("patches", "removed " + item.kind + " " + item.name);
+                                }}, new Runnable() { public void run() { refresh(); } });
+                            }
+                        })));
+            }
+        }
+        return c;
+    }
+
+    private void editScript(final ZipStore.ZipEntry z) {
+        final String job = Names.jobName(z.name);
+        bg(new Task() { public void run() throws Exception {
+            final String original = PatchStore.readZipEntry(z.file, "build-on-phone.sh");
+            final String override = patchStore.scriptOverride(job, "build-on-phone.sh");
+            main.post(new Runnable() { public void run() {
+                if (original == null && override == null) {
+                    status("No build-on-phone.sh in " + z.name);
+                    return;
+                }
+                final EditText editor = new EditText(MainActivity.this);
+                editor.setText(override != null ? override : original);
+                editor.setTypeface(Typeface.MONOSPACE);
+                editor.setTextSize(12);
+                editor.setTextColor(0xFFEEEEEE);
+                editor.setGravity(Gravity.TOP);
+                editor.setMinLines(20);
+                HorizontalScrollView hsv = new HorizontalScrollView(MainActivity.this);
+                hsv.addView(editor);
+                ScrollView sv = new ScrollView(MainActivity.this);
+                sv.addView(hsv);
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("build-on-phone.sh — " + z.name
+                                + (override != null ? " (edited)" : " (original)"))
+                        .setView(sv)
+                        .setNegativeButton("Cancel", null)
+                        .setNeutralButton("Diff vs original",
+                                new DialogInterface.OnClickListener() {
+                                    public void onClick(DialogInterface d, int w) {
+                                        showDiff("build-on-phone.sh diff",
+                                                DiffUtil.unified(
+                                                        original == null ? "" : original,
+                                                        editor.getText().toString(),
+                                                        "original (zip)",
+                                                        "edited"));
+                                    }
+                                })
+                        .setPositiveButton("Save edit",
+                                new DialogInterface.OnClickListener() {
+                                    public void onClick(DialogInterface d, int w) {
+                                        final String content = editor.getText().toString();
+                                        String check = DiffUtil.basicShellCheck(content);
+                                        if (check != null) {
+                                            status("Syntax check: " + check + " — not saved.");
+                                            return;
+                                        }
+                                        bg(new Task() { public void run() throws Exception {
+                                            PatchStore.Item item = patchStore
+                                                    .saveScriptOverride(job,
+                                                            "build-on-phone.sh", content);
+                                            log("patches", "script edited for " + z.name
+                                                    + " sha " + Names.shortSha(item.sha256));
+                                        }}, new Runnable() { public void run() {
+                                            status("Script edit saved (backup kept). "
+                                                    + "bash -n runs in Termux at build.");
+                                            refresh();
+                                        }});
+                                    }
+                                }).show();
+            }});
+        }}, null);
+    }
+
+    private void showScriptDiff(final ZipStore.ZipEntry z) {
+        final String job = Names.jobName(z.name);
+        bg(new Task() { public void run() throws Exception {
+            final String original = PatchStore.readZipEntry(z.file, "build-on-phone.sh");
+            final String override = patchStore.scriptOverride(job, "build-on-phone.sh");
+            main.post(new Runnable() { public void run() {
+                if (override == null) {
+                    status("No edits yet for " + z.name + " — script is as imported.");
+                    return;
+                }
+                showDiff("build-on-phone.sh — " + z.name,
+                        DiffUtil.unified(original == null ? "" : original, override,
+                                "original (zip)", "edited (yours)"));
+            }});
+        }}, null);
+    }
+
+    /** Colored unified diff viewer, monospace, horizontal scroll. */
+    private void showDiff(String title, String diff) {
+        android.text.SpannableStringBuilder sb =
+                new android.text.SpannableStringBuilder();
+        for (String line : diff.split("\n", -1)) {
+            int start = sb.length();
+            sb.append(line).append("\n");
+            int color = line.startsWith("+") && !line.startsWith("+++") ? 0xFFA5D6A7
+                    : line.startsWith("-") && !line.startsWith("---") ? 0xFFEF9A9A
+                    : line.startsWith("@@") ? 0xFF90CAF9 : 0xFFEEEEEE;
+            sb.setSpan(new android.text.style.ForegroundColorSpan(color),
+                    start, sb.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        TextView t = tv("", 12, false, 0xFFEEEEEE);
+        t.setText(sb);
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setPadding(dp(12), dp(8), dp(12), dp(8));
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.addView(t);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(hsv);
+        new AlertDialog.Builder(this).setTitle(title).setView(sv)
+                .setPositiveButton("Close", null).show();
+    }
+
     private void buildZip(final ZipStore.ZipEntry z) {
         status("Copying " + z.name + " to Downloads for Termux…");
         bg(new Task() { public void run() throws Exception {
@@ -890,10 +1177,38 @@ public class MainActivity extends Activity {
             Downloads.copyIn(MainActivity.this, staged, "zips", "application/zip");
             staged.delete();
             log("build", "staged zip " + unique + " for Termux build of " + z.name);
-            final String script = BuildScripts.zipBuild(unique, Names.jobName(z.name),
-                    settings.gradleTask());
+            // R20: stage enabled overrides/patches for Termux to apply.
+            String job = Names.jobName(z.name);
+            java.util.List<String[]> applyItems = new ArrayList<String[]>();
+            for (PatchStore.Item item : patchStore.list(job)) {
+                if (!item.enabled) continue;
+                File src = patchStore.fileFor(job, item);
+                if (!src.isFile()) continue;
+                File stagedItem = new File(getCacheDir(), item.fileName);
+                InputStream pin = new BufferedInputStream(new FileInputStream(src), 65536);
+                try {
+                    OutputStream pout = new BufferedOutputStream(
+                            new FileOutputStream(stagedItem), 65536);
+                    try {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = pin.read(buf)) >= 0) pout.write(buf, 0, n);
+                    } finally { pout.close(); }
+                } finally { pin.close(); }
+                Downloads.copyIn(MainActivity.this, stagedItem, "overrides",
+                        "application/octet-stream");
+                stagedItem.delete();
+                applyItems.add(new String[]{item.kind, item.fileName,
+                        item.targetPath, item.name});
+                log("patches", "staged " + item.kind + " " + item.name
+                        + " sha " + Names.shortSha(item.sha256)
+                        + " target " + item.targetPath);
+            }
+            final String script = BuildScripts.zipBuild(unique, job,
+                    settings.gradleTask(), settings.computeProfile(),
+                    BuildScripts.applyOverrides(applyItems));
             main.post(new Runnable() { public void run() {
-                runTermuxJob(Names.jobName(z.name), script);
+                runTermuxJob(Names.jobName(z.name), script, z.sha256);
             }});
         }}, null);
     }
@@ -1149,6 +1464,51 @@ public class MainActivity extends Activity {
                     showText(name, tail(text, 60000));
                 }});
             }}, null);
+        } else if (requestCode == REQ_UPLOAD_REPLACEMENT
+                || requestCode == REQ_UPLOAD_PATCH) {
+            final boolean isPatch = requestCode == REQ_UPLOAD_PATCH;
+            final ZipStore.ZipEntry targetZip = pendingUploadZip;
+            if (targetZip == null) return;
+            final String pickedName = displayName(uri);
+            final EditText targetInput = input(
+                    isPatch ? "Strip level (-pN, usually 1)"
+                            : "Target path in build tree (e.g. grayjay-pitch/app/src/…/File.kt)",
+                    isPatch ? "1" : "", false);
+            LinearLayout layout = new LinearLayout(this);
+            layout.setOrientation(LinearLayout.VERTICAL);
+            layout.setPadding(dp(16), dp(8), dp(16), dp(8));
+            layout.addView(tv((isPatch ? "Apply patch " : "Replace file with ")
+                    + pickedName + " in " + targetZip.name
+                    + "\nDry-run first for patches; backups .edroid-bak; "
+                    + "recorded in history/log.", 13, false, 0xFFCCCCCC));
+            layout.addView(targetInput);
+            new AlertDialog.Builder(this)
+                    .setTitle(isPatch ? "Upload patch" : "Upload replacement")
+                    .setView(layout)
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Add", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            final String target = targetInput.getText().toString().trim();
+                            bg(new Task() { public void run() throws Exception {
+                                InputStream in = getContentResolver().openInputStream(uri);
+                                if (in == null) throw new IOException("cannot open picked file");
+                                try {
+                                    PatchStore.Item item = patchStore.addUpload(
+                                            Names.jobName(targetZip.name),
+                                            isPatch ? "patch" : "replacement",
+                                            pickedName,
+                                            target.isEmpty() ? (isPatch ? "1" : pickedName) : target,
+                                            in);
+                                    log("patches", "added " + item.kind + " " + item.name
+                                            + " sha " + Names.shortSha(item.sha256)
+                                            + " target " + item.targetPath);
+                                } finally { in.close(); }
+                            }}, new Runnable() { public void run() {
+                                status("Added " + pickedName + " — applies on next build.");
+                                refresh();
+                            }});
+                        }
+                    }).show();
         } else if (requestCode == REQ_FOLDER) {
             try {
                 getContentResolver().takePersistableUriPermission(uri,
