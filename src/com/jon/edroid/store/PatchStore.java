@@ -1,6 +1,7 @@
 package com.jon.edroid.store;
 
 import com.jon.edroid.json.Json;
+import com.jon.edroid.model.Names;
 import com.jon.edroid.net.Http;
 import java.io.*;
 import java.util.*;
@@ -23,10 +24,102 @@ public class PatchStore {
     }
 
     private final File root;
+    /** Human-readable notes from duplicate-job migration, for the log. */
+    public final List<String> migrationNotes = new ArrayList<String>();
 
     public PatchStore(File filesDir) {
         root = new File(filesDir, "overrides");
         root.mkdirs();
+        migrateDuplicateJobDirs();
+    }
+
+    /**
+     * R21: jobs created from duplicate-counter zips ("name (5).zip")
+     * used to land in "name__5_" while the canonical zip uses "name".
+     * Move/merge those override dirs into the canonical job so script
+     * edits and patches follow the zip. On a script-override conflict
+     * the newer edit stays enabled and the older is kept, disabled.
+     */
+    private void migrateDuplicateJobDirs() {
+        File[] dirs = root.listFiles();
+        if (dirs == null) return;
+        for (File src : dirs) {
+            if (!src.isDirectory()) continue;
+            String canonical = Names.jobName(src.getName() + ".zip");
+            if (canonical.isEmpty() || canonical.equals(src.getName())) continue;
+            File dest = new File(root, canonical);
+            if (!dest.exists() && src.renameTo(dest)) {
+                migrationNotes.add("patch job normalised: " + src.getName()
+                        + " -> " + canonical);
+                continue;
+            }
+            try {
+                dest.mkdirs();
+                List<Item> merged = list(canonical);
+                List<Item> incoming = list(src.getName());
+                Map<String, Item> incomingByFile = new HashMap<String, Item>();
+                for (Item it : incoming) incomingByFile.put(it.fileName, it);
+                File[] files = src.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (!f.isFile() || f.getName().equals("index.json")) continue;
+                        String storedName = f.getName();
+                        File target = new File(dest, storedName);
+                        if (target.exists()) {
+                            if (Http.sha256Hex(f).equals(Http.sha256Hex(target))) {
+                                f.delete();
+                                continue;
+                            }
+                            storedName = "migrated-" + System.currentTimeMillis()
+                                    + "-" + f.getName();
+                            target = new File(dest, storedName);
+                        }
+                        if (!f.renameTo(target)) {
+                            copy(f, target);
+                            f.delete();
+                        }
+                        Item it = incomingByFile.get(f.getName());
+                        if (it != null) it.fileName = storedName;
+                    }
+                }
+                for (Item it : incoming) {
+                    if (!new File(dest, it.fileName).isFile()) continue;
+                    boolean duplicate = false;
+                    for (Item existing : merged) {
+                        if (existing.kind.equals(it.kind)
+                                && existing.targetPath.equals(it.targetPath)
+                                && existing.sha256.equals(it.sha256)) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (duplicate) continue;
+                    if ("script-override".equals(it.kind)) {
+                        for (Item existing : merged) {
+                            if ("script-override".equals(existing.kind)
+                                    && existing.targetPath.equals(it.targetPath)
+                                    && existing.enabled && it.enabled) {
+                                if (it.addedAt > existing.addedAt) {
+                                    existing.enabled = false;
+                                    existing.name += " (superseded duplicate)";
+                                } else {
+                                    it.enabled = false;
+                                    it.name += " (superseded duplicate)";
+                                }
+                            }
+                        }
+                    }
+                    merged.add(it);
+                }
+                saveIndex(canonical, merged);
+                new File(src, "index.json").delete();
+                src.delete();
+                migrationNotes.add("patch job merged: " + src.getName()
+                        + " -> " + canonical);
+            } catch (IOException ignored) {
+                // Leave the source dir untouched; canonical job still works.
+            }
+        }
     }
 
     public File jobDir(String job) {

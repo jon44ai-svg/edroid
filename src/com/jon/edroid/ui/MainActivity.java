@@ -24,8 +24,8 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.3";
-    static final int VERSION_CODE = 4;
+    static final String VERSION = "1.0.4";
+    static final int VERSION_CODE = 5;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -69,6 +69,7 @@ public class MainActivity extends Activity {
         zipStore = new ZipStore(this);
         buildHistory = new BuildHistory(new File(getFilesDir(), "build-history.json"));
         patchStore = new PatchStore(getFilesDir());
+        logMigrationNotes();
         int interrupted = buildHistory.markInterrupted();
         if (interrupted > 0)
             log("build", interrupted + " previous build(s) marked interrupted (no result reported)");
@@ -145,6 +146,7 @@ public class MainActivity extends Activity {
         bg(new Task() { public void run() throws Exception {
             libraryGrouped = library.grouped();
             zips = zipStore.list();
+            logMigrationNotes();
             FdroidRepo repo = new FdroidRepo(settings.fdroidRepo(), getFilesDir());
             catalog = repo.loadCachedCatalog();
         }}, done);
@@ -315,6 +317,14 @@ public class MainActivity extends Activity {
 
     private void log(String tag, String msg) {
         if (LogStore.get() != null) LogStore.get().log(tag, msg);
+    }
+
+    /** Drain R21 duplicate-name migration notes into the log, once each. */
+    private void logMigrationNotes() {
+        for (String note : zipStore.migrationNotes) log("zips", note);
+        zipStore.migrationNotes.clear();
+        for (String note : patchStore.migrationNotes) log("patches", note);
+        patchStore.migrationNotes.clear();
     }
 
     private static String tail(String s, int max) {
@@ -751,10 +761,15 @@ public class MainActivity extends Activity {
                 log("github", "downloaded " + a.name + " -> " + e.fileName);
             } else {
                 InputStream in = new BufferedInputStream(new FileInputStream(tmp), 65536);
-                try { zipStore.importZip(in, a.name); } finally { in.close(); }
+                ZipStore.ZipEntry z;
+                try { z = zipStore.importZip(in, a.name); } finally { in.close(); }
                 zips = zipStore.list();
-                doneMsg = "In Zips: " + a.name;
-                log("github", "downloaded zip " + a.name);
+                logMigrationNotes();
+                doneMsg = "In Zips: " + z.name
+                        + (z.unchanged ? " (already stored, identical)" : "");
+                log("github", "downloaded zip " + a.name
+                        + (a.name.equals(z.name) ? "" : " -> stored as " + z.name)
+                        + (z.unchanged ? " (identical copy already stored)" : ""));
             }
             tmp.delete();
             main.post(new Runnable() { public void run() {
@@ -1221,6 +1236,10 @@ public class MainActivity extends Activity {
                 pickFile(REQ_IMPORT_ZIP, new String[]{"application/zip", "*/*"});
             }
         })));
+        root.addView(tv("Duplicate-download names are normalised: "
+                + "\"name (5).zip\" is stored as \"name.zip\" and replaces the "
+                + "previous copy, keeping the same build job/cache.",
+                12, false, 0xFFAAAAAA));
         if (zips.isEmpty()) {
             root.addView(tv("\nNo zips yet.\n\nImport a zip Quill sent you (it lands in "
                     + "Downloads), or download a .zip asset from GitHub releases. "
@@ -1436,16 +1455,27 @@ public class MainActivity extends Activity {
             }});
         } else if (requestCode == REQ_IMPORT_ZIP) {
             status("Importing zip…");
+            final String[] importedMsg = {"Zip imported."};
             bg(new Task() { public void run() throws Exception {
+                String picked = displayName(uri);
                 InputStream in = getContentResolver().openInputStream(uri);
                 if (in == null) throw new IOException("cannot open picked file");
                 try {
-                    ZipStore.ZipEntry z = zipStore.importZip(in, displayName(uri));
-                    log("zips", "imported " + z.name + " (" + Names.humanSize(z.size) + ")");
+                    ZipStore.ZipEntry z = zipStore.importZip(in, picked);
+                    boolean renamed = !picked.equals(z.name);
+                    importedMsg[0] = "Zip imported as " + z.name
+                            + (renamed ? " (duplicate counter removed)" : "")
+                            + (z.unchanged ? " — identical copy already stored" : "")
+                            + ".";
+                    log("zips", "imported " + picked
+                            + (renamed ? " -> stored as " + z.name : "")
+                            + " (" + Names.humanSize(z.size) + ")"
+                            + (z.unchanged ? " (identical copy already stored)" : ""));
                 } finally { in.close(); }
                 zips = zipStore.list();
+                logMigrationNotes();
             }}, new Runnable() { public void run() {
-                status("Zip imported.");
+                status(importedMsg[0]);
                 refresh();
             }});
         } else if (requestCode == REQ_IMPORT_LOG) {

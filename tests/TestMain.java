@@ -5,6 +5,7 @@ import com.jon.edroid.store.LogExport;
 import com.jon.edroid.store.LogStore;
 import com.jon.edroid.store.BuildHistory;
 import com.jon.edroid.store.PatchStore;
+import com.jon.edroid.store.ZipStore;
 import com.jon.edroid.termux.BuildScripts;
 import java.io.*;
 import java.util.*;
@@ -21,6 +22,23 @@ public class TestMain {
         boolean ok = want == null ? got == null : want.equals(got);
         if (!ok) System.out.println("      want=" + want + " got=" + got);
         check(name, ok);
+    }
+
+    static byte[] zipBytes(String entry, String text) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(out);
+        z.putNextEntry(new java.util.zip.ZipEntry(entry));
+        z.write(text.getBytes("UTF-8"));
+        z.closeEntry();
+        z.close();
+        return out.toByteArray();
+    }
+
+    static void writeFile(File f, byte[] bytes, long modified) throws Exception {
+        f.getParentFile().mkdirs();
+        OutputStream out = new BufferedOutputStream(new FileOutputStream(f));
+        try { out.write(bytes); } finally { out.close(); }
+        if (modified > 0) f.setLastModified(modified);
     }
 
     public static void main(String[] args) throws Exception {
@@ -44,6 +62,69 @@ public class TestMain {
         eq("jobName zip", "grayjay-pitch-phone", Names.jobName("grayjay-pitch-phone.zip"));
         eq("jobName trailing slash", "llm.asm", Names.jobName("https://github.com/jon44ai-svg/llm.asm/"));
         eq("humanSize MB", "13.1 MB", Names.humanSize(13710000));
+
+        System.out.println("== Duplicate zip names (R21) ==");
+        eq("canonical zip strips (5)", "grayjay-pitch-phone.zip",
+                Names.canonicalZipName("grayjay-pitch-phone (5).zip"));
+        eq("canonical zip strips repeated counters", "grayjay-pitch-phone.zip",
+                Names.canonicalZipName("grayjay-pitch-phone (5) (6).zip"));
+        eq("canonical zip strips old sanitised __5_", "grayjay-pitch-phone.zip",
+                Names.canonicalZipName("grayjay-pitch-phone__5_.zip"));
+        eq("canonical zip keeps real version", "grayjay-pitch-phone-v0.7.zip",
+                Names.canonicalZipName("grayjay-pitch-phone-v0.7 (1).zip"));
+        eq("canonical zip keeps meaningful year", "photos__2026_.zip",
+                Names.canonicalZipName("photos (2026).zip"));
+        eq("jobName strips (5)", "grayjay-pitch-phone",
+                Names.jobName("grayjay-pitch-phone (5).zip"));
+        eq("jobName strips __5_", "grayjay-pitch-phone",
+                Names.jobName("grayjay-pitch-phone__5_.zip"));
+
+        File zipDir = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-zip-test-" + System.currentTimeMillis());
+        ZipStore zs = new ZipStore(zipDir);
+        ZipStore.ZipEntry first = zs.importZip(
+                new ByteArrayInputStream(zipBytes("a.txt", "one")),
+                "grayjay-pitch-phone (5).zip");
+        eq("import (5) stored canonical", "grayjay-pitch-phone.zip", first.name);
+        eq("import keeps original name", "grayjay-pitch-phone (5).zip",
+                first.originalName);
+        ZipStore.ZipEntry same = zs.importZip(
+                new ByteArrayInputStream(zipBytes("a.txt", "one")),
+                "grayjay-pitch-phone (6).zip");
+        check("identical re-import flagged unchanged", same.unchanged);
+        eq("identical re-import does not duplicate", 1, zs.list().size());
+        ZipStore.ZipEntry newer = zs.importZip(
+                new ByteArrayInputStream(zipBytes("a.txt", "two")),
+                "grayjay-pitch-phone (7).zip");
+        check("newer duplicate replaces", !newer.unchanged
+                && !newer.sha256.equals(first.sha256));
+        eq("replacement does not duplicate", 1, zs.list().size());
+
+        File migrateDir = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-zip-migrate-" + System.currentTimeMillis());
+        writeFile(new File(migrateDir, "grayjay-pitch-phone.zip"),
+                zipBytes("a.txt", "old"), 1000000L);
+        writeFile(new File(migrateDir, "grayjay-pitch-phone__5_.zip"),
+                zipBytes("a.txt", "newest"), 2000000L);
+        ZipStore migrated = new ZipStore(migrateDir);
+        eq("migration collapses duplicates", 1, migrated.list().size());
+        eq("migration keeps canonical name", "grayjay-pitch-phone.zip",
+                migrated.list().get(0).name);
+        check("migration keeps newest bytes",
+                "newest".equals(PatchStore.readZipEntry(
+                        migrated.list().get(0).file, "a.txt"))
+                && migrated.list().get(0).addedAt == 2000000L);
+        check("migration logged", !migrated.migrationNotes.isEmpty());
+
+        File patchMigrateDir = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-patch-migrate-" + System.currentTimeMillis());
+        PatchStore before = new PatchStore(patchMigrateDir);
+        before.saveScriptOverride("grayjay-pitch-phone__5_",
+                "build-on-phone.sh", "echo migrated\n");
+        PatchStore after = new PatchStore(patchMigrateDir);
+        eq("patch job migrates to canonical", "echo migrated\n",
+                after.scriptOverride("grayjay-pitch-phone", "build-on-phone.sh"));
+        check("patch migration logged", !after.migrationNotes.isEmpty());
 
         System.out.println("== Json generic ==");
         Object doc = Json.parse("{\"a\":[1,2.5,\"x\\u0041\",true,null],\"b\":{\"c\":\"d\"}}");

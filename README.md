@@ -30,6 +30,12 @@ minSdk 29, targetSdk 34.
   `Downloads/ApkManager/apks/` for one-tap import into the Library.
 - **Zips** — import zips (e.g. from Downloads), copy them back to
   Downloads, inspect contents, unzip & build in Termux, delete.
+  Duplicate-download names are normalised on import:
+  `name (5).zip` is stored as `name.zip`, replacing the previous copy
+  of that logical zip (identical bytes are detected by sha256 and kept
+  as-is), so the build job, extraction cache and per-job patches stay
+  stable. Existing `name__5_.zip` copies from older versions are
+  migrated the same way, newest copy winning.
 - **Logs** — persistent in-app log (timestamped, rotated at ~1 MB) of
   downloads, syncs, installs and Termux jobs incl. exit codes; copy to
   Downloads, share, clear, view Termux build logs, and **Export logs for
@@ -89,6 +95,16 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.0.4** (2026-12-22) — duplicate-download zip names handled:
+  `name (5).zip` imports as canonical `name.zip` (replacing the
+  previous copy; identical bytes detected by sha256), the build job
+  name strips the counter so the Termux extraction cache and per-job
+  patches keep matching, and existing `name (n).zip` / `name__n_.zip`
+  copies in the store (plus their patch-job dirs) are migrated,
+  newest copy winning, with the migration logged.
+- **v1.0.3** (2026-12-21) — zip-hash extraction skip + persistent
+  build dir, Eco/Balanced/Max compute profiles, build history,
+  in-app script editor + replacement/patch upload + diff viewer.
 - **v1.0.2** (2026-12-21) — build fixes from Jon's first on-device log:
   a zip containing `build-on-phone.sh` (root or project parent) now builds
   via `bash build-on-phone.sh install` (the supported entry) instead of the

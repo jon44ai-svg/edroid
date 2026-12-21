@@ -24,7 +24,74 @@ public final class Names {
                 + "_" + versionCode + ".apk";
     }
 
-    /** Repo/job name from a git URL or zip name: last path segment, no .git/.zip. */
+    /**
+     * Canonical stored name for an imported zip.
+     *
+     * Android/browser downloads rename repeated files by appending a
+     * duplicate counter before the extension, e.g.
+     * "grayjay-pitch-phone (5).zip". That counter is not part of the
+     * archive's identity: strip it (including the "__5_" form produced
+     * when older eDroid versions sanitised the parentheses) so the same
+     * logical zip always lands under the same name, build job and cache.
+     * A real version in the name is preserved:
+     * "grayjay-pitch-phone-v0.7 (1).zip" -> "grayjay-pitch-phone-v0.7.zip".
+     */
+    public static String canonicalZipName(String displayName) {
+        String s = displayName == null ? "" : displayName.trim();
+        int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (slash >= 0) s = s.substring(slash + 1);
+        if (s.isEmpty()) return "archive.zip";
+        if (s.toLowerCase().endsWith(".zip")) s = s.substring(0, s.length() - 4);
+        s = stripDuplicateSuffix(s);
+        String base = sanitize(s);
+        if (base.isEmpty() || base.equals("file")) base = "archive";
+        return base + ".zip";
+    }
+
+    /**
+     * Remove trailing download-duplicate counters: "name (5)",
+     * "name(5)", repeated "name (5) (6)", and eDroid's old sanitised
+     * spelling "name__5_". Only a counter at the very end is removed;
+     * meaningful parenthesised text elsewhere is left alone.
+     */
+    public static String stripDuplicateSuffix(String base) {
+        String s = base == null ? "" : base;
+        while (true) {
+            String t = s.trim();
+            if (t.endsWith(")")) {
+                int open = t.lastIndexOf('(');
+                if (open > 0 && isAllDigits(t.substring(open + 1, t.length() - 1))) {
+                    s = t.substring(0, open);
+                    continue;
+                }
+            }
+            // Old eDroid stored "name (5).zip" as "name__5_.zip":
+            // space -> '_', '(' -> '_', ')' -> '_'.
+            if (t.endsWith("_")) {
+                int i = t.length() - 2;
+                while (i >= 0 && Character.isDigit(t.charAt(i))) i--;
+                int digits = (t.length() - 2) - i;
+                if (digits > 0 && digits <= 3 && i >= 1
+                        && t.charAt(i) == '_' && t.charAt(i - 1) == '_') {
+                    s = t.substring(0, i - 1);
+                    continue;
+                }
+            }
+            return t;
+        }
+    }
+
+    private static boolean isAllDigits(String s) {
+        // Download counters are small; do not eat a meaningful "(2026)".
+        if (s.isEmpty() || s.length() > 3) return false;
+        for (int i = 0; i < s.length(); i++)
+            if (!Character.isDigit(s.charAt(i))) return false;
+        return true;
+    }
+
+    /** Repo/job name from a git URL or zip name: last path segment, no .git/.zip.
+     *  Zip duplicate counters (" (5)" / "__5_") are stripped so the build
+     *  directory, patch store and extraction cache stay stable. */
     public static String jobName(String urlOrName) {
         String s = urlOrName == null ? "" : urlOrName.trim();
         while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
@@ -34,7 +101,7 @@ public final class Names {
         if (colon >= 0 && slash < 0) s = s.substring(colon + 1);
         if (s.endsWith(".git")) s = s.substring(0, s.length() - 4);
         if (s.toLowerCase().endsWith(".zip")) s = s.substring(0, s.length() - 4);
-        return sanitize(s);
+        return sanitize(stripDuplicateSuffix(s));
     }
 
     public static String humanSize(long bytes) {
