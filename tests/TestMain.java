@@ -370,6 +370,40 @@ public class TestMain {
                 && r24Script.contains("does not match this zip"));
         check("R24 ffmpeg preserved still", r24Script.contains("ffmpeg-kit.aar.bak"));
 
+        System.out.println("== Warm incremental builds (R26) ==");
+        eq("stable name strips -v0.7.4", "grayjay-pitch-phone",
+                Names.stableBuildName("grayjay-pitch-phone-v0.7.4"));
+        eq("stable name strips -v2", "app", Names.stableBuildName("app-v2"));
+        eq("stable name no version unchanged", "grayjay-pitch-phone",
+                Names.stableBuildName("grayjay-pitch-phone"));
+        eq("stable name keeps inner v", "my-v2-app",
+                Names.stableBuildName("my-v2-app"));
+        eq("stable name keeps trailing digits no v", "app2",
+                Names.stableBuildName("app2"));
+        String r26Script = BuildScripts.zipBuild("grayjay-pitch-phone-v0.7.5.zip",
+                "grayjay-pitch-phone-v0.7.5", "assembleDebug", "balanced", "");
+        check("R26 stable build tree dir",
+                r26Script.contains("DIR=\"$HOME/edroid-builds/grayjay-pitch-phone\""));
+        check("R26 lock per stable tree",
+                r26Script.contains("LOCK=\"$HOME/edroid-builds/grayjay-pitch-phone.lock\""));
+        check("R26 warm sync present",
+                r26Script.contains("warm sync:") && r26Script.contains("EDROID_WARM_SYNC")
+                && r26Script.contains("unchanged (untouched)"));
+        check("R26 migration adopts old tree",
+                r26Script.contains("warm migration: adopted previous build tree"));
+        check("R26 lock before warm sync",
+                r26Script.indexOf("flock -n 9") < r26Script.indexOf("EDROID_WARM_SYNC"));
+        check("R26 step infer warm sync", "Warm sync (changed files only)".equals(
+                BuildStep.inferFromLogTail("warm sync: 3 changed, 900 unchanged (untouched), 0 removed\n")));
+        check("R26 step infer warm build", "Warm incremental build".equals(
+                BuildStep.inferFromLogTail("--- Warm build: single Gradle invocation ---\n")));
+        String patchApply = BuildScripts.applyOverrides(
+                java.util.Collections.singletonList(
+                        new String[]{"patch", "fix.patch", "1", "fix.patch"}));
+        check("R26 patch already-applied skip",
+                patchApply.contains("patch --dry-run -R -p1")
+                && patchApply.contains("already applied in persistent tree"));
+
         System.out.println("== DiffUtil + PatchStore (R20) ==");
         String diff = DiffUtil.unified("a\nb\nc\n", "a\nB\nc\nd\n", "old", "new");
         check("diff headers", diff.contains("--- old") && diff.contains("+++ new"));

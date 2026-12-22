@@ -48,6 +48,9 @@ public final class BuildStep {
             return line.substring("EDROID_STEP:".length()).trim();
         if (l.contains("phase 2/2")) return "Dex + package (phase 2/2)";
         if (l.contains("phase 1/2")) return "Kotlin compile (phase 1/2)";
+        if (l.contains("warm build:")) return "Warm incremental build";
+        if (l.contains("warm sync:")) return "Warm sync (changed files only)";
+        if (l.contains("warm migration:")) return "Adopting previous build tree";
         if (line.startsWith("> Task ")) {
             String task = line.substring("> Task ".length()).trim();
             int sp = task.indexOf(' ');

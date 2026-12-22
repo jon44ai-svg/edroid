@@ -53,8 +53,17 @@ public final class BuildScripts {
      *  or manually; the lock can. flock auto-releases on process
      *  death; mkdir fallback for systems without flock. Exit 75. */
     static String jobLock() {
+        return jobLock(null);
+    }
+
+    /** Lock per build TREE (R26: stable dir shared across versions),
+     *  not per versioned job name, so two versions can never sync/build
+     *  over the same tree concurrently. */
+    static String jobLock(String lockBase) {
+        String lock = (lockBase == null || lockBase.isEmpty())
+                ? "$JOB" : Names.sanitize(lockBase);
         return "mkdir -p \"$HOME/edroid-builds\"\n"
-            + "LOCK=\"$HOME/edroid-builds/$JOB.lock\"\n"
+            + "LOCK=\"$HOME/edroid-builds/" + lock + ".lock\"\n"
             + "if command -v flock >/dev/null 2>&1; then\n"
             + "  exec 9>\"$LOCK\"\n"
             + "  if ! flock -n 9; then\n"
@@ -163,7 +172,7 @@ public final class BuildScripts {
             + "if [ -f ./gradlew ]; then\n"
             + "  edroid_step \"Running Gradle task " + task + "\"\n"
             + "  echo \"running gradle task " + task + " via bash ./gradlew (workers=1, heap caps for phone)\"\n"
-            + "  bash ./gradlew --max-workers=1 -Dorg.gradle.jvmargs=-Xmx2g"
+            + "  bash ./gradlew --max-workers=1 --build-cache -Dorg.gradle.jvmargs=-Xmx2g"
             + " -Dkotlin.daemon.jvm.options=-Xmx1536m $AAPT2_ARG " + q(task)
             + " || { RC=$?; echo \"ERROR: gradle task " + task + " failed (exit $RC)\"; "
             + flavorHint.trim() + "; exit $RC; }\n"
@@ -173,7 +182,7 @@ public final class BuildScripts {
             + "  bash build.sh\n"
             + "elif command -v gradle >/dev/null 2>&1; then\n"
             + "  edroid_step \"Running Gradle task " + task + "\"\n"
-            + "  gradle --max-workers=1 -Dorg.gradle.jvmargs=-Xmx2g $AAPT2_ARG " + q(task)
+            + "  gradle --max-workers=1 --build-cache -Dorg.gradle.jvmargs=-Xmx2g $AAPT2_ARG " + q(task)
             + " || { RC=$?; echo \"ERROR: gradle task " + task + " failed (exit $RC)\"; "
             + flavorHint.trim() + "; exit $RC; }\n"
             + "else\n"
@@ -257,6 +266,13 @@ public final class BuildScripts {
                 sb.append("  patch -p").append(strip)
                   .append(" --backup --suffix=.edroid-bak < \"$OVR/").append(file).append("\"\n");
                 sb.append("  echo \"applied patch: ").append(name).append("\"\n");
+                // R26: persistent tree — a patch applied by a previous
+                // build is still in the tree. Reverse dry-run success
+                // means already applied: skip, do not abort as conflict.
+                sb.append("elif patch --dry-run -R -p").append(strip).append(" < \"$OVR/")
+                  .append(file).append("\" >/dev/null 2>&1; then\n");
+                sb.append("  echo \"patch already applied in persistent tree, skipping: ")
+                  .append(name).append("\"\n");
                 sb.append("else echo \"PATCH CONFLICT: ").append(name)
                   .append(" does not apply cleanly; build aborted, nothing patched\"; exit 3; fi\n");
             }
@@ -280,18 +296,142 @@ public final class BuildScripts {
         return zipBuild(zipFileName, jobName, gradleTask, profile, "");
     }
 
+    /** R26 warm sync: write only files whose content changed (CRC32
+     *  from the zip central directory vs the tree file), leave
+     *  unchanged files completely untouched (mtime + content, so
+     *  Gradle/Kotlin incremental state stays valid), delete files
+     *  that were in the previous zip but not this one, and preserve
+     *  a real ffmpeg-kit.aar over the zip's LFS pointer. Build
+     *  outputs (app/build, .gradle, .git) are not in the zip and are
+     *  never touched. Falls back to unzip-over-tree without python3. */
+    static String warmSync() {
+        return "if command -v python3 >/dev/null 2>&1; then\n"
+            + "  edroid_step \"Warm sync (changed files only)\"\n"
+            + "  echo \"warm sync: $ZIP -> $DIR (changed files only, build cache preserved)\"\n"
+            + "  python3 - \"$ZIP\" \"$DIR\" <<'EDROID_WARM_SYNC'\n"
+            + "import zipfile, os, sys, binascii, time\n"
+            + "zip_path, dest = sys.argv[1], sys.argv[2]\n"
+            + "list_path = os.path.join(dest, '.edroid-zip-files')\n"
+            + "prev = []\n"
+            + "if os.path.isfile(list_path):\n"
+            + "    prev = [l.rstrip('\\n') for l in open(list_path, encoding='utf-8') if l.strip()]\n"
+            + "changed, removed, preserved = [], [], []\n"
+            + "unchanged = 0\n"
+            + "with zipfile.ZipFile(zip_path) as z:\n"
+            + "    names = set()\n"
+            + "    for info in z.infolist():\n"
+            + "        if info.is_dir():\n"
+            + "            continue\n"
+            + "        name = info.filename\n"
+            + "        if name.startswith('/') or '..' in name.split('/'):\n"
+            + "            print('warm sync: skipping unsafe path', name)\n"
+            + "            continue\n"
+            + "        names.add(name)\n"
+            + "        target = os.path.join(dest, name)\n"
+            + "        if (name.endswith('app/aar/ffmpeg-kit.aar') and info.file_size < 1048576\n"
+            + "                and os.path.isfile(target) and os.path.getsize(target) > 1048576):\n"
+            + "            preserved.append(name); unchanged += 1; continue\n"
+            + "        if (os.path.isfile(target) and not os.path.islink(target)\n"
+            + "                and os.path.getsize(target) == info.file_size):\n"
+            + "            crc = 0\n"
+            + "            with open(target, 'rb') as f:\n"
+            + "                for chunk in iter(lambda: f.read(262144), b''):\n"
+            + "                    crc = binascii.crc32(chunk, crc)\n"
+            + "            if (crc & 0xffffffff) == info.CRC:\n"
+            + "                unchanged += 1; continue\n"
+            + "        parent = os.path.dirname(target)\n"
+            + "        if parent:\n"
+            + "            os.makedirs(parent, exist_ok=True)\n"
+            + "        tmp = target + '.edroid-tmp'\n"
+            + "        with z.open(info) as src, open(tmp, 'wb') as out:\n"
+            + "            while True:\n"
+            + "                chunk = src.read(262144)\n"
+            + "                if not chunk:\n"
+            + "                    break\n"
+            + "                out.write(chunk)\n"
+            + "        os.replace(tmp, target)\n"
+            + "        mode = (info.external_attr >> 16) & 0o777\n"
+            + "        if mode:\n"
+            + "            try:\n"
+            + "                os.chmod(target, mode)\n"
+            + "            except OSError:\n"
+            + "                pass\n"
+            + "        try:\n"
+            + "            ts = time.mktime(info.date_time + (0, 0, -1))\n"
+            + "            os.utime(target, (ts, ts))\n"
+            + "        except Exception:\n"
+            + "            pass\n"
+            + "        changed.append(name)\n"
+            + "    for name in prev:\n"
+            + "        if name in names:\n"
+            + "            continue\n"
+            + "        if '/build/' in '/' + name or name.startswith('.git/'):\n"
+            + "            continue\n"
+            + "        target = os.path.join(dest, name)\n"
+            + "        if (name.endswith('app/aar/ffmpeg-kit.aar') and os.path.isfile(target)\n"
+            + "                and os.path.getsize(target) > 1048576):\n"
+            + "            continue\n"
+            + "        if os.path.isfile(target) and not os.path.islink(target):\n"
+            + "            os.remove(target); removed.append(name)\n"
+            + "    with open(list_path + '.tmp', 'w', encoding='utf-8') as f:\n"
+            + "        for n in sorted(names):\n"
+            + "            f.write(n + '\\n')\n"
+            + "    os.replace(list_path + '.tmp', list_path)\n"
+            + "print('warm sync: %d changed, %d unchanged (untouched), %d removed'\n"
+            + "      % (len(changed), unchanged, len(removed)))\n"
+            + "for n in changed[:50]:\n"
+            + "    print('  changed:', n)\n"
+            + "if len(changed) > 50:\n"
+            + "    print('  ... and %d more changed' % (len(changed) - 50))\n"
+            + "for n in removed[:20]:\n"
+            + "    print('  removed:', n)\n"
+            + "for n in preserved:\n"
+            + "    print('  preserved real file over zip pointer:', n)\n"
+            + "EDROID_WARM_SYNC\n"
+            + "else\n"
+            + "  edroid_step \"Extracting zip\"\n"
+            + "  echo \"unzipping $ZIP -> $DIR (no python3; over existing tree, cache preserved)\"\n"
+            + "  FF=\"$(find \"$DIR\" -path '*app/aar/ffmpeg-kit.aar' -size +1M 2>/dev/null | head -1)\"\n"
+            + "  [ -n \"$FF\" ] && cp \"$FF\" \"$DIR/.ffmpeg-kit.aar.bak\" || true\n"
+            + "  unzip -q -o \"$ZIP\" -d \"$DIR\"\n"
+            + "  if [ -f \"$DIR/.ffmpeg-kit.aar.bak\" ]; then\n"
+            + "    FF2=\"$(find \"$DIR\" -path '*app/aar/ffmpeg-kit.aar' 2>/dev/null | head -1)\"\n"
+            + "    [ -n \"$FF2\" ] && cp \"$DIR/.ffmpeg-kit.aar.bak\" \"$FF2\""
+            + " && echo \"preserved real ffmpeg-kit.aar across unzip\"\n"
+            + "  fi\n"
+            + "fi\n";
+    }
+
     public static String zipBuild(String zipFileName, String jobName, String gradleTask,
                                   String profile, String applyStep) {
         String zipName = zipFileName;
         String name = Names.sanitize(jobName);
-        // R18: persistent build dir. Hash the staged zip; skip extraction
-        // when unchanged so project build cache survives. When changed,
-        // extract OVER the tree (never rm -rf) and preserve a real
-        // ffmpeg-kit.aar across the unzip (zip ships an LFS pointer).
+        // R26: ONE persistent build tree per app across versions.
+        // The job/log name stays versioned; the tree dir strips the
+        // version suffix so app/build + .gradle incremental state
+        // survives a new zip version. First run adopts the newest
+        // previous versioned tree (mv, same filesystem) instead of
+        // starting cold. R18 hash-skip still applies when the zip
+        // itself is unchanged.
+        String stable = Names.stableBuildName(name);
         String body = "ZIP=\"$HOME/storage/downloads/ApkManager/zips/" + Names.sanitize(zipName) + "\"\n"
-            + "DIR=\"$HOME/edroid-builds/" + name + "\"\n"
+            + "DIR=\"$HOME/edroid-builds/" + stable + "\"\n"
+            + "echo \"build tree: $DIR (stable across versions; job $JOB)\"\n"
             + "[ -f \"$ZIP\" ] || { echo \"ERROR: zip not found: $ZIP\"; exit 2; }\n"
-            + jobLock()
+            + jobLock(stable)
+            + "if [ ! -f \"$DIR/.edroid-zip.sha256\" ] && [ ! -f \"$DIR/build-on-phone.sh\" ]; then\n"
+            + "  OLD=$(ls -dt \"$HOME\"/edroid-builds/" + stable + "-v*/ 2>/dev/null | head -1) || true\n"
+            + "  if [ -n \"${OLD:-}\" ] && { [ -d \"${OLD}grayjay-pitch/app/build\" ]"
+            + " || [ -d \"${OLD}app/build\" ] || [ -f \"${OLD}.edroid-zip.sha256\" ]; }; then\n"
+            + "    rmdir \"$DIR\" 2>/dev/null || true\n"
+            + "    if [ ! -e \"$DIR\" ]; then\n"
+            + "      mv \"${OLD%/}\" \"$DIR\"\n"
+            + "      edroid_step \"Adopting previous build tree\"\n"
+            + "      echo \"warm migration: adopted previous build tree ${OLD%/} -> $DIR"
+            + " (incremental state preserved)\"\n"
+            + "    fi\n"
+            + "  fi\n"
+            + "fi\n"
             + "mkdir -p \"$DIR\"\n"
             + "edroid_step \"Hashing zip\"\n"
             + "ZIP_SHA=$(sha256sum \"$ZIP\" | cut -d' ' -f1)\n"
@@ -302,16 +442,7 @@ public final class BuildScripts {
             + "  edroid_step \"Cached extraction (skipping unzip)\"\n"
             + "  echo \"zip unchanged: cached extraction, skipping unzip (build cache preserved)\"\n"
             + "else\n"
-            + "  edroid_step \"Extracting zip\"\n"
-            + "  echo \"unzipping $ZIP -> $DIR (over existing tree, cache preserved)\"\n"
-            + "  FF=\"$(find \"$DIR\" -path '*app/aar/ffmpeg-kit.aar' -size +1M 2>/dev/null | head -1)\"\n"
-            + "  [ -n \"$FF\" ] && cp \"$FF\" \"$DIR/.ffmpeg-kit.aar.bak\" || true\n"
-            + "  unzip -q -o \"$ZIP\" -d \"$DIR\"\n"
-            + "  if [ -f \"$DIR/.ffmpeg-kit.aar.bak\" ]; then\n"
-            + "    FF2=\"$(find \"$DIR\" -path '*app/aar/ffmpeg-kit.aar' 2>/dev/null | head -1)\"\n"
-            + "    [ -n \"$FF2\" ] && cp \"$DIR/.ffmpeg-kit.aar.bak\" \"$FF2\""
-            + " && echo \"preserved real ffmpeg-kit.aar across unzip\"\n"
-            + "  fi\n"
+            + warmSync()
             + "  printf '%s' \"$ZIP_SHA\" > \"$STAMP\"\n"
             + "fi\n"
             + "cd \"$DIR\"\n"

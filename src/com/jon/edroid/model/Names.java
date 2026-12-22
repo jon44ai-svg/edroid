@@ -123,6 +123,30 @@ public final class Names {
         return sanitize(stripDuplicateSuffix(s));
     }
 
+    /**
+     * R26: stable build-tree name for a job: strip a trailing version
+     * suffix ("-v0.7.4", "-v2", "_v1.0") so every version of the same
+     * app builds in ONE persistent tree and Gradle/Kotlin incremental
+     * state (app/build, .gradle) survives across versions. Previously
+     * the dir was named after the versioned zip, so each new version
+     * extracted fresh and recompiled everything. A name without a
+     * version suffix is returned unchanged; the base must be non-empty.
+     */
+    public static String stableBuildName(String job) {
+        String s = job == null ? "" : job.trim();
+        int i = s.length();
+        // Trailing version digits/dots: 0.7.4 / 2 / 1.0.
+        while (i > 0 && (Character.isDigit(s.charAt(i - 1)) || s.charAt(i - 1) == '.')) i--;
+        if (i == s.length() || i == 0) return s;           // no trailing version
+        if (!Character.isDigit(s.charAt(s.length() - 1))) return s;
+        int v = i - 1;
+        if (v < 1 || (s.charAt(v) != 'v' && s.charAt(v) != 'V')) return s;
+        int sep = v - 1;
+        if (s.charAt(sep) != '-' && s.charAt(sep) != '_' && s.charAt(sep) != '.') return s;
+        String base = s.substring(0, sep);
+        return base.isEmpty() ? s : base;
+    }
+
     public static String humanSize(long bytes) {
         if (bytes < 1024) return bytes + " B";
         String[] u = {"KB", "MB", "GB"};
