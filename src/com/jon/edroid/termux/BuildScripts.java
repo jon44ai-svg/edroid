@@ -405,7 +405,10 @@ public final class BuildScripts {
     public static String zipBuild(String zipFileName, String jobName, String gradleTask,
                                   String profile, String applyStep) {
         String zipName = zipFileName;
-        String name = Names.sanitize(jobName);
+        // R27: canonicalise here too, so JOB/log/status names and the
+        // stable tree are right even if a caller passes a renamed
+        // Grayjay spelling ("Grayjay_v0.7.5_zip").
+        String name = Names.jobName(jobName);
         // R26: ONE persistent build tree per app across versions.
         // The job/log name stays versioned; the tree dir strips the
         // version suffix so app/build + .gradle incremental state

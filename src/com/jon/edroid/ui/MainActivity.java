@@ -27,8 +27,10 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.8";
-    static final int VERSION_CODE = 8;
+    static final String VERSION = "1.0.9";
+    // Must match AndroidManifest versionCode (was 8 vs manifest 9 in
+    // v1.0.8, so log exports understated the installed build).
+    static final int VERSION_CODE = 10;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -1291,43 +1293,87 @@ public class MainActivity extends Activity {
     /**
      * R23.1 single-flight: one build at a time. Two Gradle builds in
      * the same Termux tree collide (2026-12-22 log: job-2 started
-     * while job-1 still ran). A build started by this process refuses
-     * outright; a reconciled entry from before a restart (Termux may
-     * or may not still be building it) can be explicitly marked
-     * interrupted by Jon, who can see the Termux session. Setup-check
+     * while job-1 still ran). A reconciled entry from before a
+     * restart (Termux may or may not still be building it) can be
+     * explicitly marked interrupted by Jon, who can see the Termux
+     * session. R27: the same escape hatch applies to a build started
+     * by THIS process once its step/log heartbeat is stale
+     * (BuildHistory.STALE_HEARTBEAT_MS) — Termux exited / the phone
+     * was closed mid-build, so no callback will ever arrive and the
+     * slot would otherwise be held until an eDroid restart. While
+     * the heartbeat is fresh the refusal stands, no button. The
+     * stale case warns Jon to confirm in Termux first; the per-tree
+     * flock in the generated script is the second guard. Setup-check
      * is exempt and not recorded in build history.
      */
     private void runTermuxJob(final String label, final String script,
                               final String zipSha256, boolean recordHistory) {
         if (recordHistory) {
-            final BuildHistory.Entry active =
-                    buildHistory.activeEntry(System.currentTimeMillis());
+            final long now = System.currentTimeMillis();
+            final BuildHistory.Entry active = buildHistory.activeEntry(now);
             if (active != null) {
+                final boolean startedHere = pendingJobs.containsKey(active.id);
+                final boolean canMark =
+                        active.canMarkInterruptedByUser(startedHere, now);
+                final long heartbeatAge = active.heartbeatAgeMs(now);
+                final String heartbeat = heartbeatAge == Long.MAX_VALUE
+                        ? "no step/log heartbeat ever recorded"
+                        : "last step/log update "
+                          + Names.humanDuration(heartbeatAge) + " ago"
+                          + (active.lastActivityAt() > 0
+                             ? " (" + date(active.lastActivityAt()) + ")" : "");
                 log("build", "refused second build '" + label + "': '" + active.name
-                        + "' (" + active.id + ") still active");
+                        + "' (" + active.id + ") still active; startedHere="
+                        + startedHere + ", heartbeatAgeMs="
+                        + (heartbeatAge == Long.MAX_VALUE ? "none" : heartbeatAge)
+                        + ", markInterruptedOffered=" + canMark);
                 status("Build already running: " + active.name
                         + " — wait for it to finish.");
+                String message = "'" + active.name + "' is still building in Termux"
+                        + " (started " + date(active.startedAt) + ", "
+                        + Names.humanDuration(active.durationMs()) + " so far"
+                        + (active.currentStep.isEmpty() ? ""
+                           : ", step: " + active.currentStep)
+                        + "; " + heartbeat + ").\n\n"
+                        + "Starting '" + label + "' now would run two "
+                        + "builds in the same Termux tree and they would collide.";
+                if (canMark && startedHere) {
+                    message += "\n\nBut that heartbeat is stale (over "
+                            + Names.humanDuration(BuildHistory.STALE_HEARTBEAT_MS)
+                            + " with no step/log update), so Termux may have "
+                            + "been closed or killed and no result will ever "
+                            + "arrive. Check the Termux session first: only "
+                            + "mark it interrupted if no build is running there.";
+                } else if (canMark) {
+                    message += "\n\nThis build was started before eDroid "
+                            + "restarted, so eDroid cannot tell whether "
+                            + "Termux is still building it. Check the Termux "
+                            + "session: only mark it interrupted if it is "
+                            + "really done there.";
+                } else {
+                    message += " Wait for the running build to finish. "
+                            + "(If Termux died, marking it interrupted "
+                            + "becomes available after "
+                            + Names.humanDuration(BuildHistory.STALE_HEARTBEAT_MS)
+                            + " with no step/log update.)";
+                }
                 AlertDialog.Builder b = new AlertDialog.Builder(this)
                         .setTitle("Build already running")
-                        .setMessage("'" + active.name + "' is still building in Termux"
-                                + " (started " + date(active.startedAt) + ", "
-                                + Names.humanDuration(active.durationMs()) + " so far"
-                                + (active.currentStep.isEmpty() ? ""
-                                   : ", step: " + active.currentStep)
-                                + ").\n\nStarting '" + label + "' now would run two "
-                                + "builds in the same Termux tree and they would collide. "
-                                + "Wait for the running build to finish.")
+                        .setMessage(message)
                         .setNegativeButton("Wait", null);
-                if (!pendingJobs.containsKey(active.id)) {
-                    // Not started by this process (eDroid restarted):
-                    // Jon can confirm from Termux that it is really done.
-                    b.setPositiveButton("It's done — mark interrupted & start",
+                if (canMark) {
+                    b.setPositiveButton(startedHere
+                                    ? "Checked Termux — mark interrupted & start"
+                                    : "It's done — mark interrupted & start",
                             new DialogInterface.OnClickListener() {
                                 public void onClick(DialogInterface d, int w) {
+                                    pendingJobs.remove(active.id);
                                     buildHistory.markInterruptedById(active.id);
-                                    log("build", "previous build " + active.name
-                                            + " marked interrupted by user; starting "
-                                            + label);
+                                    log("build", (startedHere
+                                            ? "stale-heartbeat build " : "previous build ")
+                                            + active.name
+                                            + " marked interrupted by user ("
+                                            + heartbeat + "); starting " + label);
                                     runTermuxJob(label, script, zipSha256, true);
                                 }
                             });
@@ -2047,7 +2093,10 @@ public class MainActivity extends Activity {
         })));
         root.addView(tv("Duplicate-download names are normalised: "
                 + "\"name (5).zip\" is stored as \"name.zip\" and replaces the "
-                + "previous copy, keeping the same build job/cache.",
+                + "previous copy, keeping the same build job/cache. Renamed "
+                + "Grayjay packages (\"Grayjay v0.7.5 zip.zip\") are stored as "
+                + "\"grayjay-pitch-phone-v0.7.5.zip\" so they reuse the warm "
+                + "build tree.",
                 12, false, 0xFFAAAAAA));
         if (zips.isEmpty()) {
             root.addView(tv("\nNo zips yet.\n\nImport a zip Quill sent you (it lands in "

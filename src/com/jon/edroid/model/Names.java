@@ -35,17 +35,120 @@ public final class Names {
      * logical zip always lands under the same name, build job and cache.
      * A real version in the name is preserved:
      * "grayjay-pitch-phone-v0.7 (1).zip" -> "grayjay-pitch-phone-v0.7.zip".
+     *
+     * R27: renamed Grayjay fork packages are recognised too. A file
+     * manager / share sheet turned "grayjay-pitch-phone-v0.7.5.zip"
+     * into "Grayjay v0.7.5 zip.zip" (stored "Grayjay_v0.7.5_zip.zip"),
+     * which named a fresh job and a fresh, cold build tree instead of
+     * the warm grayjay-pitch-phone tree. Any case/separator spelling
+     * of grayjay + optional pitch/phone tokens + vX.Y[.Z] + optional
+     * trailing "zip" token + optional duplicate counter maps back to
+     * "grayjay-pitch-phone-vX.Y[.Z].zip". Names with any other word
+     * (upstream "grayjay-android", "grayjay-foo-v1.2", every
+     * non-Grayjay zip) are untouched apart from the counter strip.
      */
     public static String canonicalZipName(String displayName) {
         String s = displayName == null ? "" : displayName.trim();
         int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
         if (slash >= 0) s = s.substring(slash + 1);
         if (s.isEmpty()) return "archive.zip";
+        String grayjay = grayjayCanonicalBase(s);
+        if (grayjay != null) return grayjay + ".zip";
         if (s.toLowerCase().endsWith(".zip")) s = s.substring(0, s.length() - 4);
         s = stripDuplicateSuffix(s);
         String base = sanitize(s);
         if (base.isEmpty() || base.equals("file")) base = "archive";
         return base + ".zip";
+    }
+
+    /**
+     * R27: canonical Grayjay fork base name ("grayjay-pitch-phone" or
+     * "grayjay-pitch-phone-vX.Y[.Z]") for a recognised spelling, else
+     * null. Recognised: first token "grayjay" (any case, space /
+     * underscore / hyphen separators), then only pitch/phone tokens
+     * (either, both, or neither), one version token vX.Y[.Z] (bare
+     * X.Y[.Z] also accepted), an optional trailing "zip" token, and
+     * duplicate counters ("(1)", "__1_"). A version is required unless
+     * a pitch/phone token is present, so plain upstream "grayjay.zip"
+     * is NOT claimed as the fork. Any other token rejects the name.
+     */
+    static String grayjayCanonicalBase(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (slash >= 0) s = s.substring(slash + 1).trim();
+        // Extension(s) and end duplicate counters, in any order:
+        // "Grayjay v0.7.5 zip (1).zip", "grayjay...-v0.7.5.zip.zip".
+        while (true) {
+            String t = stripDuplicateSuffix(s);
+            if (t.toLowerCase().endsWith(".zip"))
+                t = t.substring(0, t.length() - 4).trim();
+            if (t.equals(s)) break;
+            s = t;
+        }
+        if (s.isEmpty()) return null;
+        String[] parts = s.toLowerCase().split("[-_\\s]+");
+        java.util.List<String> tokens = new java.util.ArrayList<String>();
+        for (String p : parts) {
+            if (p.isEmpty()) continue;
+            // Separator-less spellings of the known words.
+            if (p.equals("grayjaypitchphone")) {
+                tokens.add("grayjay"); tokens.add("pitch"); tokens.add("phone");
+            } else if (p.equals("grayjaypitch")) {
+                tokens.add("grayjay"); tokens.add("pitch");
+            } else if (p.equals("pitchphone")) {
+                tokens.add("pitch"); tokens.add("phone");
+            } else {
+                tokens.add(p);
+            }
+        }
+        if (tokens.isEmpty() || !tokens.get(0).equals("grayjay")) return null;
+        boolean pitchOrPhone = false;
+        String version = null;
+        for (int i = 1; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            // Counter glued to a token: "v0.7.5(1)", "zip(2)".
+            tok = stripDuplicateSuffix(tok);
+            while (tok.endsWith(".zip")) tok = tok.substring(0, tok.length() - 4);
+            if (tok.equals("pitch") || tok.equals("phone")) {
+                pitchOrPhone = true;
+            } else if (tok.equals("zip")) {
+                // Optional trailing "zip" word from a renamed download.
+            } else if (isDuplicateCounterToken(tok)) {
+                // "(1)" mid-name; a bare 1-3 digit token is the
+                // sanitised "__1_" form, only trusted after a version
+                // (before one it could be a meaningful number).
+                if (tok.charAt(0) != '(' && version == null) return null;
+            } else if (isVersionToken(tok)) {
+                if (version != null) return null;
+                version = tok.startsWith("v") ? tok : "v" + tok;
+            } else {
+                return null;
+            }
+        }
+        if (version == null && !pitchOrPhone) return null;
+        return "grayjay-pitch-phone" + (version == null ? "" : "-" + version);
+    }
+
+    /** "(1)" / "1" download-duplicate counter token (1-3 digits). */
+    private static boolean isDuplicateCounterToken(String tok) {
+        String digits = tok;
+        if (digits.startsWith("(") && digits.endsWith(")") && digits.length() > 2)
+            digits = digits.substring(1, digits.length() - 1);
+        return isAllDigits(digits);
+    }
+
+    /** vX.Y[.Z] (a fourth component is preserved too), or bare X.Y[.Z]. */
+    private static boolean isVersionToken(String tok) {
+        String v = tok.startsWith("v") ? tok.substring(1) : tok;
+        String[] nums = v.split("\\.", -1);
+        if (nums.length < 2 || nums.length > 4) return false;
+        for (String n : nums) {
+            if (n.isEmpty() || n.length() > 4) return false;
+            for (int i = 0; i < n.length(); i++)
+                if (!Character.isDigit(n.charAt(i))) return false;
+        }
+        return true;
     }
 
     /**
@@ -110,7 +213,11 @@ public final class Names {
 
     /** Repo/job name from a git URL or zip name: last path segment, no .git/.zip.
      *  Zip duplicate counters (" (5)" / "__5_") are stripped so the build
-     *  directory, patch store and extraction cache stay stable. */
+     *  directory, patch store and extraction cache stay stable. R27:
+     *  renamed Grayjay spellings ("Grayjay v0.7.5 zip.zip") map to the
+     *  canonical job "grayjay-pitch-phone-v0.7.5" as well, so patch
+     *  dirs / history / logs follow the zip even for a copy stored
+     *  under the bad name before this fix. */
     public static String jobName(String urlOrName) {
         String s = urlOrName == null ? "" : urlOrName.trim();
         while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
@@ -118,6 +225,8 @@ public final class Names {
         if (slash >= 0) s = s.substring(slash + 1);
         int colon = s.lastIndexOf(':');
         if (colon >= 0 && slash < 0) s = s.substring(colon + 1);
+        String grayjay = grayjayCanonicalBase(s);
+        if (grayjay != null) return grayjay;
         if (s.endsWith(".git")) s = s.substring(0, s.length() - 4);
         if (s.toLowerCase().endsWith(".zip")) s = s.substring(0, s.length() - 4);
         return sanitize(stripDuplicateSuffix(s));
@@ -133,6 +242,9 @@ public final class Names {
      * version suffix is returned unchanged; the base must be non-empty.
      */
     public static String stableBuildName(String job) {
+        // R27: a renamed Grayjay job ("Grayjay_v0.7.5_zip") still
+        // builds in the one warm grayjay-pitch-phone tree.
+        if (grayjayCanonicalBase(job) != null) return "grayjay-pitch-phone";
         String s = job == null ? "" : job.trim();
         int i = s.length();
         // Trailing version digits/dots: 0.7.4 / 2 / 1.0.

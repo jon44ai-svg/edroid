@@ -35,7 +35,13 @@ minSdk 29, targetSdk 34.
   of that logical zip (identical bytes are detected by sha256 and kept
   as-is), so the build job, extraction cache and per-job patches stay
   stable. Existing `name__5_.zip` copies from older versions are
-  migrated the same way, newest copy winning.
+  migrated the same way, newest copy winning. Renamed Grayjay fork
+  packages are recognised too: `Grayjay v0.7.5 zip.zip` (any
+  case/space/underscore spelling, optional pitch/phone tokens,
+  optional trailing `zip`, duplicate counters) is stored as
+  `grayjay-pitch-phone-v0.7.5.zip`, so it reuses the warm
+  `grayjay-pitch-phone` build tree instead of starting a cold one;
+  non-Grayjay names are untouched.
 - **Logs** — persistent in-app log (timestamped, rotated at ~1 MB) of
   downloads, syncs, installs and Termux jobs incl. exit codes; copy to
   Downloads, share, clear, view Termux build logs, and **Export logs for
@@ -95,6 +101,30 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.0.9** (2026-12-22) — renamed-zip + dead-build recovery (R27):
+  Grayjay fork zips renamed by a file manager/share sheet
+  (`Grayjay v0.7.5 zip.zip`, `Grayjay_v0.7.5_zip.zip`, case/space/
+  underscore spellings, optional pitch/phone tokens, optional
+  trailing `zip`, duplicate counters) canonicalise to
+  `grayjay-pitch-phone-vX.Y[.Z].zip` / job `grayjay-pitch-phone-vX.Y[.Z]`
+  / the warm `grayjay-pitch-phone` tree, including copies already
+  stored under the bad name (migrated, newest wins); non-Grayjay
+  names untouched. Single-flight escape hatch: a build started by
+  this eDroid process can now be marked interrupted once its
+  step/log heartbeat is stale (10 min with no update — Termux
+  closed/killed mid-build), with a confirm-in-Termux warning; while
+  the heartbeat is fresh the refusal stands, and previous-process
+  builds keep their existing mark-interrupted button.
+  `versionCode` reconciled (manifest 10 = `VERSION_CODE` 10; v1.0.8
+  shipped manifest 9 vs code 8). 246 JVM tests.
+- **v1.0.8** (2026-12-22) — warm incremental builds (R26): one
+  persistent build tree per app across zip versions (version suffix
+  stripped, newest previous versioned tree adopted/migrated),
+  changed-files-only sync into the tree, build lock per stable
+  tree, already-applied patches skipped.
+- **v1.0.7** (2026-12-22) — structured log viewer + full-screen
+  detail sheets (R24), Termux build lock (`flock`, exit 75), zip
+  build-manifest mismatch check.
 - **v1.0.6** (2026-12-22) — build-process safety (R23, from Jon's
   2026-12-22 log): single-flight builds (a second build is refused
   while one is running in Termux — two Gradle builds in one tree
@@ -152,7 +182,8 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 Semver: GitHub release tags `vX.Y.Z` match `versionName`; `versionCode`
 increments by 1 every release. Bump both in `AndroidManifest.xml`
-(and `VERSION` in `ui/MainActivity.java`), rebuild, publish a release
+(and `VERSION`/`VERSION_CODE` in `ui/MainActivity.java` — a JVM test
+asserts they agree), rebuild, publish a release
 with the APK asset — installed copies self-update from it.
 
 ## Build

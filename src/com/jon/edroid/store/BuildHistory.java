@@ -19,6 +19,14 @@ public class BuildHistory {
     /** R23.3: activity this recent at restart = build may still be
      *  running in Termux; keep it "running" pending reconciliation. */
     public static final long RECONCILE_GRACE_MS = 20L * 60 * 1000;
+    /** R27: no step/log heartbeat for this long = the Termux side is
+     *  presumed dead (Termux exited / phone closed mid-build, so no
+     *  callback will ever arrive). Only then may a build started by
+     *  THIS eDroid process be marked interrupted by hand; while the
+     *  heartbeat is fresh the single-flight refusal stands. 10 min is
+     *  well past a silent Gradle/Kotlin phase (log mtime/step polls
+     *  keep moving) and the dialog still makes Jon confirm in Termux. */
+    public static final long STALE_HEARTBEAT_MS = 10L * 60 * 1000;
 
     public static class Entry {
         public String id = "";
@@ -57,6 +65,34 @@ public class BuildHistory {
             if (isRunning()) return true;
             return "interrupted".equals(status)
                     && now - lastActivityAt() < RECONCILE_GRACE_MS;
+        }
+
+        /** Age of the last step/log heartbeat; MAX_VALUE if none ever
+         *  recorded (stepUpdatedAt and startedAt both missing). */
+        public long heartbeatAgeMs(long now) {
+            long last = lastActivityAt();
+            if (last <= 0) return Long.MAX_VALUE;
+            return Math.max(0, now - last);
+        }
+
+        /** R27: heartbeat stale (or never recorded) past the threshold. */
+        public boolean isHeartbeatStale(long now) {
+            return heartbeatAgeMs(now) >= STALE_HEARTBEAT_MS;
+        }
+
+        /**
+         * R23.1 + R27: may Jon mark this active build interrupted to
+         * free the single-flight slot? A build from a previous eDroid
+         * process: always (he can see the Termux session; eDroid
+         * cannot know if it survived the restart). A build started by
+         * this process: only once its heartbeat is stale — while it
+         * is fresh, Termux is demonstrably still building and a
+         * second build would collide in the same tree.
+         */
+        public boolean canMarkInterruptedByUser(boolean startedByThisProcess,
+                                                long now) {
+            if (!isActive(now)) return false;
+            return !startedByThisProcess || isHeartbeatStale(now);
         }
 
         /** Elapsed so far for a running build; total once finished. */

@@ -404,6 +404,144 @@ public class TestMain {
                 patchApply.contains("patch --dry-run -R -p1")
                 && patchApply.contains("already applied in persistent tree"));
 
+        System.out.println("== Grayjay rename + stale heartbeat (R27) ==");
+        // The 2026-12-22 incident: the v0.7.5 zip arrived renamed and
+        // got a fresh job/tree ("Grayjay_v0.7.5_zip"), losing the warm
+        // incremental build. Every spelling maps to the canonical one.
+        String[] grayjayVariants = {
+            "Grayjay v0.7.5 zip.zip",
+            "Grayjay_v0.7.5_zip.zip",
+            "GRAYJAY PITCH PHONE V0.7.5.ZIP",
+            "grayjay-pitch-phone-v0.7.5.zip",
+            "Grayjay phone v0.7.5 (1).zip",
+            "Grayjay_v0.7.5__2_.zip",
+            "Grayjay v0.7.5 zip (3).zip",
+            "Grayjay-v0.7.5.zip",
+            "Grayjay pitch-phone 0.7.5.zip",
+            "GrayjayPitchPhone v0.7.5.zip",
+            "/storage/emulated/0/Download/Grayjay v0.7.5 zip.zip",
+        };
+        for (String variant : grayjayVariants) {
+            eq("R27 canonical " + variant, "grayjay-pitch-phone-v0.7.5.zip",
+                    Names.canonicalZipName(variant));
+            eq("R27 job " + variant, "grayjay-pitch-phone-v0.7.5",
+                    Names.jobName(variant));
+            eq("R27 stable tree " + variant, "grayjay-pitch-phone",
+                    Names.stableBuildName(Names.jobName(variant)));
+        }
+        eq("R27 canonical two-part version", "grayjay-pitch-phone-v0.7.zip",
+                Names.canonicalZipName("Grayjay pitch v0.7.zip"));
+        eq("R27 canonical no version pitch/phone", "grayjay-pitch-phone.zip",
+                Names.canonicalZipName("Grayjay pitch phone.zip"));
+        eq("R27 job patch-dir spelling", "grayjay-pitch-phone-v0.7.5",
+                Names.jobName("Grayjay_v0.7.5_zip"));
+        eq("R27 stable tree raw variant", "grayjay-pitch-phone",
+                Names.stableBuildName("Grayjay_v0.7.5_zip"));
+        // Non-Grayjay / non-fork names are untouched.
+        eq("R27 non-grayjay untouched", "myapp_v1.2_zip.zip",
+                Names.canonicalZipName("myapp v1.2 zip.zip"));
+        eq("R27 grayjay-android untouched", "grayjay-android-v1.2.zip",
+                Names.canonicalZipName("grayjay-android-v1.2.zip"));
+        eq("R27 grayjay-foo untouched", "grayjay-foo-v1.2.zip",
+                Names.canonicalZipName("grayjay-foo-v1.2.zip"));
+        eq("R27 plain grayjay not claimed", "grayjay.zip",
+                Names.canonicalZipName("grayjay.zip"));
+        eq("R27 grayjay beta untouched", "grayjay-v1.2-beta.zip",
+                Names.canonicalZipName("grayjay-v1.2-beta.zip"));
+        eq("R27 notgrayjay untouched", "notgrayjay_v1.2_zip.zip",
+                Names.canonicalZipName("notgrayjay v1.2 zip.zip"));
+        eq("R27 non-grayjay job untouched", "myapp-v1.2",
+                Names.jobName("myapp-v1.2.zip"));
+        // Import + migration of a copy already stored under the bad name.
+        File r27Dir = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-r27-" + System.currentTimeMillis());
+        ZipStore r27 = new ZipStore(r27Dir);
+        ZipStore.ZipEntry r27Entry = r27.importZip(
+                new ByteArrayInputStream(zipBytes("a.txt", "x")),
+                "Grayjay v0.7.5 zip.zip");
+        eq("R27 import stored canonical", "grayjay-pitch-phone-v0.7.5.zip",
+                r27Entry.name);
+        File r27MigrateDir = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-r27-migrate-" + System.currentTimeMillis());
+        writeFile(new File(r27MigrateDir, "grayjay-pitch-phone-v0.7.5.zip"),
+                zipBytes("a.txt", "old"), 1000000L);
+        writeFile(new File(r27MigrateDir, "Grayjay_v0.7.5_zip.zip"),
+                zipBytes("a.txt", "newest"), 2000000L);
+        ZipStore r27Migrated = new ZipStore(r27MigrateDir);
+        eq("R27 migration collapses renamed copy", 1, r27Migrated.list().size());
+        eq("R27 migration canonical name", "grayjay-pitch-phone-v0.7.5.zip",
+                r27Migrated.list().get(0).name);
+        check("R27 migration keeps newest bytes",
+                "newest".equals(PatchStore.readZipEntry(
+                        r27Migrated.list().get(0).file, "a.txt")));
+        // Generated script: canonical JOB + warm tree even from a variant.
+        String r27Script = BuildScripts.zipBuild(
+                "edroid-1-Grayjay_v0.7.5_zip.zip", "Grayjay_v0.7.5_zip",
+                "assembleDebug", "balanced", "");
+        check("R27 script canonical job",
+                r27Script.contains("JOB='grayjay-pitch-phone-v0.7.5'"));
+        check("R27 script warm tree",
+                r27Script.contains("DIR=\"$HOME/edroid-builds/grayjay-pitch-phone\""));
+        check("R27 script lock warm tree",
+                r27Script.contains("LOCK=\"$HOME/edroid-builds/grayjay-pitch-phone.lock\""));
+        // Stale-heartbeat escape hatch (in-process builds).
+        File r27HistFile = File.createTempFile("edroid-r27-hist", ".json");
+        r27HistFile.delete();
+        BuildHistory r27Hist = new BuildHistory(r27HistFile);
+        BuildHistory.Entry hb = r27Hist.start("hb-1",
+                "grayjay-pitch-phone-v0.7.5", "sha", "balanced");
+        check("R27 fresh heartbeat refuses in-process mark",
+                !hb.canMarkInterruptedByUser(true, hb.startedAt + 60 * 1000));
+        check("R27 just under threshold refuses",
+                !hb.canMarkInterruptedByUser(true,
+                        hb.startedAt + BuildHistory.STALE_HEARTBEAT_MS - 1));
+        check("R27 stale heartbeat offers in-process mark",
+                hb.canMarkInterruptedByUser(true,
+                        hb.startedAt + BuildHistory.STALE_HEARTBEAT_MS));
+        check("R27 previous-process offers even when fresh",
+                hb.canMarkInterruptedByUser(false, hb.startedAt + 60 * 1000));
+        BuildHistory.Entry noHb = new BuildHistory.Entry();
+        noHb.id = "hb-2"; noHb.status = "running";
+        noHb.startedAt = 0; noHb.stepUpdatedAt = 0;
+        check("R27 no heartbeat ever is stale",
+                noHb.isHeartbeatStale(System.currentTimeMillis())
+                && noHb.canMarkInterruptedByUser(true,
+                        System.currentTimeMillis()));
+        BuildHistory.Entry legacy = new BuildHistory.Entry();
+        legacy.id = "hb-3"; legacy.status = "running";
+        legacy.startedAt = 1000000L; legacy.stepUpdatedAt = 0;
+        check("R27 legacy no stepUpdatedAt uses startedAt heartbeat",
+                !legacy.canMarkInterruptedByUser(true, legacy.startedAt + 60000)
+                && legacy.canMarkInterruptedByUser(true,
+                        legacy.startedAt + BuildHistory.STALE_HEARTBEAT_MS));
+        BuildHistory.Entry finishedHb = new BuildHistory.Entry();
+        finishedHb.id = "hb-4"; finishedHb.status = "success";
+        finishedHb.startedAt = 1000000L; finishedHb.stepUpdatedAt = 1000000L;
+        check("R27 finished build cannot be marked",
+                !finishedHb.canMarkInterruptedByUser(false,
+                        finishedHb.startedAt + BuildHistory.STALE_HEARTBEAT_MS));
+        // Manifest / MainActivity version agreement + exactly 3 permissions.
+        String manifest = new String(java.nio.file.Files.readAllBytes(
+                new File("AndroidManifest.xml").toPath()), "UTF-8");
+        String mainActivity = new String(java.nio.file.Files.readAllBytes(
+                new File("src/com/jon/edroid/ui/MainActivity.java").toPath()),
+                "UTF-8");
+        java.util.regex.Matcher mv = java.util.regex.Pattern
+                .compile("android:versionName=\"([^\"]+)\"").matcher(manifest);
+        java.util.regex.Matcher mc = java.util.regex.Pattern
+                .compile("android:versionCode=\"(\\d+)\"").matcher(manifest);
+        java.util.regex.Matcher av = java.util.regex.Pattern
+                .compile("VERSION = \"([^\"]+)\"").matcher(mainActivity);
+        java.util.regex.Matcher ac = java.util.regex.Pattern
+                .compile("VERSION_CODE = (\\d+)").matcher(mainActivity);
+        check("R27 version fields present",
+                mv.find() && mc.find() && av.find() && ac.find());
+        eq("R27 versionName matches MainActivity VERSION", mv.group(1), av.group(1));
+        eq("R27 versionCode matches MainActivity VERSION_CODE",
+                mc.group(1), ac.group(1));
+        int permCount = manifest.split("<uses-permission").length - 1;
+        eq("R27 exactly 3 permissions", 3, permCount);
+
         System.out.println("== DiffUtil + PatchStore (R20) ==");
         String diff = DiffUtil.unified("a\nb\nc\n", "a\nB\nc\nd\n", "old", "new");
         check("diff headers", diff.contains("--- old") && diff.contains("+++ new"));
