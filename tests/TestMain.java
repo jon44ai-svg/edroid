@@ -42,6 +42,22 @@ public class TestMain {
         if (modified > 0) f.setLastModified(modified);
     }
 
+
+    static String runAdoption(File home) throws Exception {
+        String script = "DIR=\"$HOME/edroid-builds/grayjay-pitch-phone\"\n"
+                + BuildScripts.treeAdoption("grayjay-pitch-phone");
+        ProcessBuilder pb = new ProcessBuilder("bash", "-c", script);
+        pb.environment().put("HOME", home.getAbsolutePath());
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        InputStream in = proc.getInputStream();
+        byte[] buf = new byte[4096]; int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        proc.waitFor();
+        return new String(out.toByteArray(), "UTF-8");
+    }
+
     public static void main(String[] args) throws Exception {
         System.out.println("== VersionCmp ==");
         check("v1.2.3 > 1.2.2", VersionCmp.isNewer("v1.2.3", "1.2.2"));
@@ -542,6 +558,62 @@ public class TestMain {
         int permCount = manifest.split("<uses-permission").length - 1;
         eq("R27 exactly 3 permissions", 3, permCount);
 
+        // R27 addendum (v1.0.10): build-tree adoption. Simulate Jon's
+        // exact layout: stale stable tree (script present, old
+        // manifest/build) + successful renamed Grayjay_v0.7.5_zip.
+        System.out.println("== Build-tree adoption (R27 addendum) ==");
+        String adoptScript = BuildScripts.zipBuild(
+                "grayjay-pitch-phone-v0.7.6.zip", "grayjay-pitch-phone-v0.7.6",
+                "assembleDebug", "balanced", "");
+        check("R27a adoption in script", adoptScript.contains("EDROID_ADOPT")
+                && adoptScript.contains("adopted previous build tree"));
+        check("R27a adoption after lock, before warm sync",
+                adoptScript.indexOf("flock -n 9") < adoptScript.indexOf("EDROID_ADOPT")
+                && adoptScript.indexOf("EDROID_ADOPT") < adoptScript.indexOf("EDROID_WARM_SYNC"));
+        check("R27a success marker written",
+                adoptScript.contains(".edroid-build-ok"));
+        File adoptHome = new File(System.getProperty("java.io.tmpdir"),
+                "edroid-adopt-" + System.currentTimeMillis());
+        File builds = new File(adoptHome, "edroid-builds");
+        long oldT = 1700000000000L, newT = 1800000000000L;
+        writeFile(new File(builds, "grayjay-pitch-phone/build-on-phone.sh"),
+                "echo stale\n".getBytes("UTF-8"), oldT);
+        writeFile(new File(builds, "grayjay-pitch-phone/grayjay-build-manifest.txt"),
+                "package_version=0.6.0\n".getBytes("UTF-8"), oldT);
+        writeFile(new File(builds, "grayjay-pitch-phone/grayjay-pitch/app/build/stale.txt"),
+                "stale".getBytes("UTF-8"), oldT);
+        writeFile(new File(builds, "Grayjay_v0.7.5_zip/build-on-phone.sh"),
+                "echo new\n".getBytes("UTF-8"), newT);
+        writeFile(new File(builds, "Grayjay_v0.7.5_zip/grayjay-build-manifest.txt"),
+                "package_version=0.7.5\n".getBytes("UTF-8"), newT);
+        writeFile(new File(builds, "Grayjay_v0.7.5_zip/.edroid-zip.sha256"),
+                "abc".getBytes("UTF-8"), newT);
+        writeFile(new File(builds, "Grayjay_v0.7.5_zip/grayjay-pitch/app/build/warm.txt"),
+                "warm".getBytes("UTF-8"), newT);
+        String adoptOut = runAdoption(adoptHome);
+        check("R27a renamed tree adopted", adoptOut.contains(
+                "adopted previous build tree")
+                && new File(builds, "grayjay-pitch-phone/grayjay-pitch/app/build/warm.txt").isFile()
+                && !new File(builds, "Grayjay_v0.7.5_zip").exists());
+        boolean staleAside = false;
+        for (String n : builds.list())
+            if (n.startsWith("grayjay-pitch-phone.stale-")
+                    && new File(builds, n + "/grayjay-pitch/app/build/stale.txt").isFile())
+                staleAside = true;
+        check("R27a stale tree renamed aside, not deleted", staleAside);
+        String adoptOut2 = runAdoption(adoptHome);
+        check("R27a adoption idempotent", adoptOut2.contains("no previous build tree")
+                && new File(builds, "grayjay-pitch-phone/grayjay-pitch/app/build/warm.txt").isFile());
+        // Locked candidate is skipped, stable kept.
+        writeFile(new File(builds, "Grayjay_v0.7.6_zip/build-on-phone.sh"),
+                "echo locked\n".getBytes("UTF-8"), newT + 100000);
+        writeFile(new File(builds, "Grayjay_v0.7.6_zip/grayjay-build-manifest.txt"),
+                "package_version=0.7.6\n".getBytes("UTF-8"), newT + 100000);
+        new File(builds, "Grayjay_v0.7.6_zip.lock.d").mkdirs();
+        String adoptOut3 = runAdoption(adoptHome);
+        check("R27a locked candidate skipped", adoptOut3.contains("skipped (build lock held)")
+                && new File(builds, "Grayjay_v0.7.6_zip").isDirectory()
+                && new File(builds, "grayjay-pitch-phone/grayjay-pitch/app/build/warm.txt").isFile());
         System.out.println("== DiffUtil + PatchStore (R20) ==");
         String diff = DiffUtil.unified("a\nb\nc\n", "a\nB\nc\nd\n", "old", "new");
         check("diff headers", diff.contains("--- old") && diff.contains("+++ new"));
