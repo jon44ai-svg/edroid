@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="screenshot"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_screenshot_short"
+        android:shortcutLongLabel="@string/shortcut_screenshot_long">
+        <intent
+            android:action="com.jon.edroid.logger.action.SCREENSHOT"
+            android:targetPackage="com.jon.edroid.logger"
+            android:targetClass="com.jon.edroid.logger.CaptureActivity"/>
+    </shortcut>
+    <shortcut
+        android:shortcutId="record"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_record_short"
+        android:shortcutLongLabel="@string/shortcut_record_long">
+        <intent
+            android:action="com.jon.edroid.logger.action.RECORD"
+            android:targetPackage="com.jon.edroid.logger"
+            android:targetClass="com.jon.edroid.logger.CaptureActivity"/>
+    </shortcut>
+    <shortcut
+        android:shortcutId="new_report"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_new_short"
+        android:shortcutLongLabel="@string/shortcut_new_long">
+        <intent
+            android:action="com.jon.edroid.logger.action.NEW_REPORT"
+            android:targetPackage="com.jon.edroid.logger"
+            android:targetClass="com.jon.edroid.logger.MainActivity"/>
+    </shortcut>
+</shortcuts>

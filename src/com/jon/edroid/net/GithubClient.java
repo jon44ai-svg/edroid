@@ -47,6 +47,34 @@ public class GithubClient {
         }
     }
 
+    /** Newest release whose tag starts with tagPrefix and which carries
+     *  assetName (exact), skipping prereleases. R30: eDroid manager
+     *  (vX.Y.Z / edroid.apk) and eDroid Logger (logger-vX.Y.Z /
+     *  edroid-logger.apk) release from the same repo on independent
+     *  cadences — neither may masquerade as the other's update.
+     *  Pure selection over an already-fetched list; JVM-testable. */
+    public static Github.Release pickRelease(List<Github.Release> releases,
+                                             String tagPrefix, String assetName) {
+        Github.Release best = null;
+        for (Github.Release rel : releases) {
+            if (rel.prerelease || rel.tag == null
+                    || !rel.tag.startsWith(tagPrefix)) continue;
+            boolean hasAsset = assetName == null || assetName.isEmpty();
+            for (Github.Asset a : rel.assets)
+                if (a.name.equals(assetName)) hasAsset = true;
+            if (!hasAsset) continue;
+            if (best == null || com.jon.edroid.model.VersionCmp
+                    .compare(rel.tag, best.tag) > 0) best = rel;
+        }
+        return best;
+    }
+
+    public Github.Release latestReleaseFor(String owner, String repo,
+                                           String tagPrefix, String assetName)
+            throws IOException {
+        return pickRelease(listReleases(owner, repo), tagPrefix, assetName);
+    }
+
     static Github.Release parseRelease(Map<String, Object> m) {
         Github.Release rel = new Github.Release();
         rel.tag = Json.asString(m.get("tag_name"));

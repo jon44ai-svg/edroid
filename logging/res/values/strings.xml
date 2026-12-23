@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_screenshot_short">Screenshot bug</string>
+    <string name="shortcut_screenshot_long">Screenshot bug (new report)</string>
+    <string name="shortcut_record_short">Record bug</string>
+    <string name="shortcut_record_long">Record bug (new report)</string>
+    <string name="shortcut_new_short">New bug report</string>
+    <string name="shortcut_new_long">New bug report</string>
+</resources>

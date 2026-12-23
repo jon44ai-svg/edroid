@@ -1,9 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.jon.edroid"
-    android:versionCode="11"
-    android:versionName="1.0.10">
+    android:versionCode="12"
+    android:versionName="1.1.0">
 
+    <!-- R30: signature-only permission for eDroid Logger (same signing
+         key) to pull fresh logs at bug-report send time. Defining a
+         permission is not requesting one: eDroid still USES exactly
+         three permissions below. -->
+    <permission
+        android:name="com.jon.edroid.permission.READ_LOGS"
+        android:protectionLevel="signature"/>
     <!-- Exactly three permissions. See PLAN.md / README.md for rationale. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
@@ -11,6 +18,7 @@
 
     <queries>
         <package android:name="com.termux"/>
+        <package android:name="com.jon.edroid.logger"/>
         <intent>
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/>
@@ -33,6 +41,11 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <provider
+            android:name=".provider.LogProvider"
+            android:authorities="com.jon.edroid.logs"
+            android:exported="true"
+            android:readPermission="com.jon.edroid.permission.READ_LOGS"/>
         <provider
             android:name=".provider.ApkFileProvider"
             android:authorities="com.jon.edroid.files"

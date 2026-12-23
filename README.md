@@ -46,6 +46,16 @@ minSdk 29, targetSdk 34.
   downloads, syncs, installs and Termux jobs incl. exit codes; copy to
   Downloads, share, clear, view Termux build logs, and **Export logs for
   Quill** (structured bundle, schema below).
+- **Bug reports (R30, separated logging layer)** — capture/send lives in
+  the companion app **eDroid Logger** (`logging/`, package
+  `com.jon.edroid.logger`), which updates independently
+  (`logger-vX.Y.Z` releases) and hot-updates its `logging/config.json`
+  in seconds with no reinstall. Screenshot/record any app (QS tiles,
+  shortcuts, share target), one tap sends a single `edroid.bug/1` zip
+  (media + report + fresh eDroid logs pulled via the signature-only
+  `com.jon.edroid.logs` provider) to the agent. eDroid's Logs tab has
+  the entry buttons; capture permissions live only in Logger, so the
+  manager stays at exactly three. See `logging/README.md`.
 
 ## Log export schema (`edroid.log/1`)
 
@@ -100,6 +110,15 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
    much less gzipped, then caches it).
 
 ## Changelog
+
+- **v1.1.0 + Logger v1.0.0** (2026-12-23, R30) — logging layer
+  separated into eDroid Logger companion app (own `logger-v*`
+  releases, hot-updatable `logging/config.json`, screenshot/recording
+  capture, QS tiles/shortcuts/share target, one-tap `edroid.bug/1`
+  bundle with fresh logs). Manager: signature-permission log provider,
+  Logs-tab bug buttons, self-update filtered to `v*`/`edroid.apk` so
+  Logger releases never masquerade as manager updates. Manager still
+  exactly 3 permissions, same signing key.
 
 - **v1.0.9** (2026-12-22) — renamed-zip + dead-build recovery (R27):
   Grayjay fork zips renamed by a file manager/share sheet

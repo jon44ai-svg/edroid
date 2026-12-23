@@ -27,10 +27,10 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.0.10";
+    static final String VERSION = "1.1.0";
     // Must match AndroidManifest versionCode (was 8 vs manifest 9 in
     // v1.0.8, so log exports understated the installed build).
-    static final int VERSION_CODE = 11;
+    static final int VERSION_CODE = 12;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -938,7 +938,7 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            Github.Release self = gh.latestRelease(SELF_OWNER, SELF_REPO);
+            Github.Release self = gh.latestReleaseFor(SELF_OWNER, SELF_REPO, "v", "edroid.apk");
             if (self != null && VersionCmp.isNewer(self.tag, VERSION))
                 report.append("⬆ eDroid itself: ").append(self.tag)
                         .append(" (GitHub tab -> Check self-update)\n");
@@ -1234,7 +1234,7 @@ public class MainActivity extends Activity {
 
     private void checkSelfUpdate(final boolean interactive) {
         bg(new Task() { public void run() throws Exception {
-            final Github.Release rel = new GithubClient().latestRelease(SELF_OWNER, SELF_REPO);
+            final Github.Release rel = new GithubClient().latestReleaseFor(SELF_OWNER, SELF_REPO, "v", "edroid.apk");
             main.post(new Runnable() { public void run() {
                 if (rel == null) {
                     String msg = "No eDroid release yet at github.com/" + SELF_OWNER + "/"
@@ -1250,7 +1250,8 @@ public class MainActivity extends Activity {
                     return;
                 }
                 Github.Asset apk = null;
-                for (Github.Asset a : rel.assets) if (a.isApk()) { apk = a; break; }
+                for (Github.Asset a : rel.assets)
+                    if (a.name.equals("edroid.apk")) { apk = a; break; }
                 final Github.Asset asset = apk;
                 log("update", "eDroid " + rel.tag + " available");
                 status("⬆ eDroid " + rel.tag + " available (GitHub tab).");
@@ -2151,6 +2152,23 @@ public class MainActivity extends Activity {
     // ---------- Logs tab ----------
 
     private void buildLogsScreen(LinearLayout root) {
+        // R30: logging/bug reports live in eDroid Logger (separate APK,
+        // updates independently + hot-updatable config). This tab keeps
+        // the stable shim: view/export here, capture/send in Logger.
+        root.addView(buttonRow(
+                btn("🐞 New bug report (Logger)", new View.OnClickListener() {
+                    public void onClick(View v) { openLogger(); }
+                }),
+                btn("📸 Screenshot bug", new View.OnClickListener() {
+                    public void onClick(View v) { openLoggerCapture(false); }
+                }),
+                btn("⏺ Record bug", new View.OnClickListener() {
+                    public void onClick(View v) { openLoggerCapture(true); }
+                })));
+        root.addView(tv("Bug reports (screenshot/recording + fresh logs, "
+                + "one-tap bundle to your agent) live in eDroid Logger — "
+                + "the separated logging layer. It updates on its own "
+                + "cadence; its config updates in seconds.", 12, false, 0xFFCE93D8));
         root.addView(buttonRow(
                 btn("Export logs for Quill (.jsonl)", new View.OnClickListener() {
                     public void onClick(View v) { exportLogs(); }
@@ -2232,6 +2250,65 @@ public class MainActivity extends Activity {
                     }
                 })));
         render.run();
+    }
+
+    /** R30: hand off to eDroid Logger; if it is not installed yet,
+     *  fetch its latest logger-v* release into the library to install. */
+    private void openLogger() {
+        Intent i = new Intent("com.jon.edroid.logger.action.NEW_REPORT");
+        i.setPackage("com.jon.edroid.logger");
+        try {
+            startActivity(i);
+            log("logs", "opened eDroid Logger new-report");
+        } catch (Exception e) {
+            offerLoggerDownload();
+        }
+    }
+
+    private void openLoggerCapture(boolean record) {
+        Intent i = new Intent(record
+                ? "com.jon.edroid.logger.action.RECORD"
+                : "com.jon.edroid.logger.action.SCREENSHOT");
+        i.setPackage("com.jon.edroid.logger");
+        try {
+            startActivity(i);
+            log("logs", "opened eDroid Logger " + (record ? "record" : "screenshot"));
+        } catch (Exception e) {
+            offerLoggerDownload();
+        }
+    }
+
+    private void offerLoggerDownload() {
+        confirm("Install eDroid Logger?",
+                "The separated logging/bug-report app is not installed yet. "
+                + "Download its latest release into the library, then "
+                + "install it from the Library tab (same signing key, so "
+                + "it can pull eDroid logs into bug bundles).",
+                new Runnable() { public void run() {
+                    status("Finding latest eDroid Logger release…");
+                    bg(new Task() { public void run() throws Exception {
+                        final Github.Release rel = new GithubClient()
+                                .latestReleaseFor(SELF_OWNER, SELF_REPO,
+                                        "logger-v", "edroid-logger.apk");
+                        main.post(new Runnable() { public void run() {
+                            if (rel == null) {
+                                status("No Logger release found yet.");
+                                return;
+                            }
+                            Github.Asset asset = null;
+                            for (Github.Asset a : rel.assets)
+                                if (a.name.equals("edroid-logger.apk")) asset = a;
+                            if (asset == null) {
+                                status("Logger release has no APK asset.");
+                                return;
+                            }
+                            Github.Repo self = new Github.Repo();
+                            self.fullName = SELF_OWNER + "/" + SELF_REPO;
+                            self.name = SELF_REPO;
+                            downloadGithubAsset(self, rel, asset);
+                        }});
+                    }}, null);
+                }});
     }
 
     /** Builds the edroid.log/1 JSONL bundle, copies it to

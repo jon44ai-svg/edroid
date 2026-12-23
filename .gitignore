@@ -2,3 +2,4 @@ build/
 *.keystore
 *.apk
 local.properties
+logging/build/

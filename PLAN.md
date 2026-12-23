@@ -31,6 +31,10 @@ com.termux + MAIN/LAUNCHER). No notifications, no foreground service.
 Semver tags `vX.Y.Z` on GitHub releases of jon44ai-svg/edroid; versionCode
 increments by 1 per release. App self-updates from those releases. Library
 keeps every APK version per package with signer + sha256 recorded.
+R30: eDroid Logger (logging/) releases as `logger-vX.Y.Z` /
+`edroid-logger.apk` from the same repo on its own cadence, plus a
+hot-updatable `logging/config.json` fetched in seconds. Each app's
+self-update filters by tag prefix + exact asset name.
 
 ## Build / test
 `./build.sh` (JDK17 + Android SDK build-tools 34 + platform 34) -> build/edroid.apk

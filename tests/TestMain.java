@@ -820,6 +820,34 @@ public class TestMain {
                     && termux.latest().fileName.startsWith("/com.termux_"));
         }
 
+        System.out.println("== Release picking (R30 independent cadences) ==");
+        {
+            java.util.List<Github.Release> pickRels = new ArrayList<Github.Release>();
+            String[][] spec = {
+                {"v1.0.10", "edroid.apk"}, {"logger-v1.0.0", "edroid-logger.apk"},
+                {"v1.1.0", "edroid.apk"}, {"logger-v1.2.0", "edroid-logger.apk"},
+                {"logger-v9.9.9", "other.apk"}, {"v9.9.9", "edroid-logger.apk"}};
+            for (String[] sp : spec) {
+                Github.Release r = new Github.Release();
+                r.tag = sp[0];
+                Github.Asset a = new Github.Asset();
+                a.name = sp[1];
+                r.assets.add(a);
+                pickRels.add(r);
+            }
+            Github.Release pre = new Github.Release();
+            pre.tag = "v2.0.0"; pre.prerelease = true;
+            Github.Asset pa = new Github.Asset(); pa.name = "edroid.apk";
+            pre.assets.add(pa); pickRels.add(pre);
+            eq("manager pick ignores logger releases", "v1.1.0",
+                    GithubClient.pickRelease(pickRels, "v", "edroid.apk").tag);
+            eq("logger pick ignores manager releases", "logger-v1.2.0",
+                    GithubClient.pickRelease(pickRels, "logger-v",
+                            "edroid-logger.apk").tag);
+            check("no match -> null",
+                    GithubClient.pickRelease(pickRels, "nope-", "x.apk") == null);
+        }
+
         System.out.println("\n" + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }
