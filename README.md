@@ -111,6 +111,25 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.1.1** (2026-12-24) — GitHub releases no longer stuck: the
+  per-repo release list was cached write-once for the life of the
+  process, so a release published while eDroid stayed open never
+  appeared (out-of-pitch showed v0.7.16 while GitHub had v0.7.18).
+  Expanding a repo or re-entering the GitHub tab now refetches
+  (15 s guard, cached list stays on screen meanwhile), the open
+  repo shows a Refresh releases button + last-checked time, Load
+  repos clears every cached list, and API GETs send
+  `Cache-Control: no-cache` so GitHub's 60 s cache can't hide a
+  just-published release either. Also a native-UI sweep (Jon
+  screenshot of the gray system Settings dialog): all 8
+  AlertDialogs (Settings, confirms, F-Droid versions, build logs,
+  upload replacement/patch, build-running guards) are now
+  app-styled sheets with pill buttons, the Settings Switches are
+  On/Off pills, the progress bar uses app colors, and duplicate
+  in-app Toasts are gone (status line only; the build-finished
+  toast stays for when eDroid is backgrounded). Logger v1.0.1
+  likewise: severity Spinner → chip row, confirm AlertDialog →
+  app-styled sheet.
 - **v1.1.0 + Logger v1.0.0** (2026-12-23, R30) — logging layer
   separated into eDroid Logger companion app (own `logger-v*`
   releases, hot-updatable `logging/config.json`, screenshot/recording

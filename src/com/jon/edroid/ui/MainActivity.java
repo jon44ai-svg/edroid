@@ -27,10 +27,10 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.1.0";
+    static final String VERSION = "1.1.1";
     // Must match AndroidManifest versionCode (was 8 vs manifest 9 in
     // v1.0.8, so log exports understated the installed build).
-    static final int VERSION_CODE = 12;
+    static final int VERSION_CODE = 13;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -85,6 +85,16 @@ public class MainActivity extends Activity {
     private List<Github.Repo> repos = new ArrayList<Github.Repo>();
     private final Map<String, List<Github.Release>> releasesCache =
             new HashMap<String, List<Github.Release>>();
+    // v1.1.1: the cache above used to be write-once per process, so a
+    // release published while eDroid stayed open never appeared (Jon:
+    // out-of-pitch stuck at v0.7.16 while GitHub had v0.7.18). Track
+    // fetch time + in-flight per repo: expanding / re-entering the tab
+    // refetches (15 s guard only, unauthenticated GitHub allows
+    // 60 req/h), Refresh and Load repos always refetch.
+    private final Map<String, Long> releasesFetchedAt =
+            new HashMap<String, Long>();
+    private final java.util.Set<String> releasesInFlight =
+            new java.util.HashSet<String>();
     private String expandedRepo = "";
     // R24 structured log viewer state
     private String logFilter = "all";
@@ -274,6 +284,11 @@ public class MainActivity extends Activity {
         root.addView(statusView, statusLp);
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
+        // App colors, not the system teal (v1.1.1 native-UI sweep).
+        progress.setProgressTintList(ColorStateList.valueOf(COL_ACCENT));
+        progress.setProgressBackgroundTintList(
+                ColorStateList.valueOf(COL_SURFACE2));
+        progress.setIndeterminateTintList(ColorStateList.valueOf(COL_ACCENT));
         progress.setVisibility(View.GONE);
         root.addView(progress);
 
@@ -302,7 +317,16 @@ public class MainActivity extends Activity {
             b.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
                     pressAnim(v);
-                    if (!tab.equals(name)) { tab = name; refresh(); }
+                    if (!tab.equals(name)) {
+                        tab = name;
+                        refresh();
+                        // Coming back to GitHub with a repo open means
+                        // "anything new?" — refetch its releases.
+                        if (tab.equals("GitHub")) {
+                            Github.Repo open = repoByFullName(expandedRepo);
+                            if (open != null) fetchReleases(open, false);
+                        }
+                    }
                 }
             });
             tabButtons.add(b);
@@ -319,44 +343,32 @@ public class MainActivity extends Activity {
     private void showSettings() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(10), dp(18), dp(6));
-        final Switch showTime = new Switch(this);
-        showTime.setText("Show time next to dates");
-        showTime.setTextColor(COL_TEXT);
-        showTime.setTextSize(15);
-        showTime.setChecked(settings.showTimeNextToDates());
         final TextView example = tv("", 12, false, COL_MUTED);
-        example.setPadding(dp(4), dp(2), 0, dp(10));
+        example.setPadding(dp(2), 0, 0, dp(8));
         final Runnable updateExample = new Runnable() { public void run() {
             example.setText("Example: " + date(System.currentTimeMillis()));
         }};
-        showTime.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            public void onCheckedChanged(CompoundButton b, boolean checked) {
-                settings.setShowTimeNextToDates(checked);
-                updateExample.run();
-                refresh();
-            }
-        });
-        box.addView(showTime);
+        box.addView(toggleRow("Show time next to dates",
+                settings.showTimeNextToDates(), new ToggleListener() {
+                    public void onToggle(boolean on) {
+                        settings.setShowTimeNextToDates(on);
+                        updateExample.run();
+                        refresh();
+                    }
+                }));
         box.addView(example);
         updateExample.run();
-        final Switch anims = new Switch(this);
-        anims.setText("Animations");
-        anims.setTextColor(COL_TEXT);
-        anims.setTextSize(15);
-        anims.setChecked(settings.animations());
-        anims.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            public void onCheckedChanged(CompoundButton b, boolean checked) {
-                settings.setAnimations(checked);
-                refresh();
-            }
-        });
-        box.addView(anims);
+        box.addView(toggleRow("Animations", settings.animations(),
+                new ToggleListener() {
+                    public void onToggle(boolean on) {
+                        settings.setAnimations(on);
+                        refresh();
+                    }
+                }));
         box.addView(tv("Small fade/slide on tab changes, button press "
                 + "feedback, and a pulsing dot on running builds.",
                 12, false, COL_MUTED));
-        new AlertDialog.Builder(this).setTitle("Settings").setView(box)
-                .setPositiveButton("Done", null).show();
+        sheet("Settings", box, new String[]{"Done"}, null);
     }
 
     private TextView tv(String text, int sp, boolean bold, int color) {
@@ -467,8 +479,6 @@ public class MainActivity extends Activity {
                 main.post(new Runnable() { public void run() {
                     hideProgress();
                     status("Error: " + e.getMessage());
-                    Toast.makeText(MainActivity.this, "Error: " + e.getMessage(),
-                            Toast.LENGTH_LONG).show();
                 }});
             }
         }});
@@ -530,12 +540,113 @@ public class MainActivity extends Activity {
         return new SimpleDateFormat(pattern, Locale.US).format(new Date(ms));
     }
 
+    /** v1.1.1: every dialog is an app-styled sheet — no native
+     *  AlertDialog/Switch/setItems anywhere (Jon screenshot
+     *  2026-12-24: gray system Settings dialog). Body scrolls;
+     *  action buttons are the app's pill buttons and dismiss first,
+     *  then run their listener (null listener = just dismiss). */
+    private Dialog sheet(String title, View body, String[] labels,
+                         final View.OnClickListener[] listeners) {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(rounded(COL_SURFACE, COL_STROKE, 22));
+        root.setPadding(dp(18), dp(16), dp(18), dp(12));
+        TextView head = tv(title, 17, true, COL_TEXT);
+        head.setPadding(0, 0, 0, dp(10));
+        root.addView(head);
+        if (body != null) {
+            ScrollView sv = new ScrollView(this);
+            sv.addView(body);
+            root.addView(sv, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+        final Dialog dialog = new Dialog(this);
+        if (labels != null && labels.length > 0) {
+            Button[] actions = new Button[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                final int idx = i;
+                actions[i] = btn(labels[i], new View.OnClickListener() {
+                    public void onClick(View v) {
+                        dialog.dismiss();
+                        if (listeners != null && listeners[idx] != null)
+                            listeners[idx].onClick(v);
+                    }
+                });
+            }
+            root.addView(buttonRow(actions));
+        }
+        dialog.setContentView(root);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(0x00000000));
+            dialog.getWindow().setLayout(
+                    (int) (getResources().getDisplayMetrics().widthPixels * 0.92),
+                    WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+        return dialog;
+    }
+
+    private interface ItemPick { void onPick(int which); }
+
+    /** App-styled replacement for AlertDialog.setItems. */
+    private void listSheet(String title, String[] items, final ItemPick pick) {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        final Dialog[] holder = new Dialog[1];
+        for (int i = 0; i < items.length; i++) {
+            final int idx = i;
+            Button b = btn(items[i], new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (holder[0] != null) holder[0].dismiss();
+                    pick.onPick(idx);
+                }
+            });
+            b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            body.addView(b, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+        holder[0] = sheet(title, body, new String[]{"Cancel"}, null);
+    }
+
+    private interface ToggleListener { void onToggle(boolean on); }
+
+    /** App-styled replacement for the native Switch: label + pill. */
+    private View toggleRow(String label, boolean initial,
+                           final ToggleListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+        row.addView(tv(label, 15, false, COL_TEXT),
+                new LinearLayout.LayoutParams(0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final boolean[] state = {initial};
+        final Button pill = btn(initial ? "On" : "Off", null);
+        pill.setMinHeight(dp(40));
+        stylePill(pill, initial);
+        pill.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                pressAnim(v);
+                state[0] = !state[0];
+                pill.setText(state[0] ? "On" : "Off");
+                stylePill(pill, state[0]);
+                listener.onToggle(state[0]);
+            }
+        });
+        row.addView(pill, new LinearLayout.LayoutParams(
+                dp(76), LinearLayout.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
     private void confirm(String title, String msg, final Runnable yes) {
-        new AlertDialog.Builder(this).setTitle(title).setMessage(msg)
-                .setPositiveButton("Yes", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) { yes.run(); }
-                })
-                .setNegativeButton("Cancel", null).show();
+        sheet(title, wrapText(msg, 14, COL_MUTED),
+                new String[]{"Cancel", "Yes"},
+                new View.OnClickListener[]{null, new View.OnClickListener() {
+                    public void onClick(View v) { yes.run(); }
+                }});
     }
 
     private void copyToClipboard(String label, String text) {
@@ -860,23 +971,23 @@ public class MainActivity extends Activity {
             if (active != null) {
                 log("update", "self-update install deferred: build " + active.name
                         + " still active");
-                new AlertDialog.Builder(this)
-                        .setTitle("Build still running")
-                        .setMessage("'" + active.name + "' is still building in Termux"
+                sheet("Build still running",
+                        wrapText("'" + active.name + "' is still building in Termux"
                                 + " (started " + date(active.startedAt) + ", "
                                 + Names.humanDuration(active.durationMs()) + " so far).\n\n"
                                 + "Updating eDroid now restarts eDroid. Termux keeps "
                                 + "building, but the result callback and build history "
                                 + "may be delayed or lost. Recommended: wait until the "
-                                + "build finishes, then install the update from the library.")
-                        .setNegativeButton("Wait for build", null)
-                        .setPositiveButton("Install anyway", new DialogInterface.OnClickListener() {
-                            public void onClick(DialogInterface d, int w) {
+                                + "build finishes, then install the update from the library.",
+                                14, COL_MUTED),
+                        new String[]{"Wait for build", "Install anyway"},
+                        new View.OnClickListener[]{null, new View.OnClickListener() {
+                            public void onClick(View v) {
                                 log("update", "self-update install override during build "
                                         + active.name);
                                 doInstall(e);
                             }
-                        }).show();
+                        }});
                 return;
             }
         }
@@ -1075,12 +1186,11 @@ public class MainActivity extends Activity {
             items[i] = v.versionName + " (" + v.versionCode + ")  "
                     + Names.humanSize(v.size) + "  " + date(v.added);
         }
-        new AlertDialog.Builder(this).setTitle(app.name + " — versions")
-                .setItems(items, new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int which) {
-                        downloadFdroid(app, app.versions.get(which));
-                    }
-                }).setNegativeButton("Cancel", null).show();
+        listSheet(app.name + " — versions", items, new ItemPick() {
+            public void onPick(int which) {
+                downloadFdroid(app, app.versions.get(which));
+            }
+        });
     }
 
     private void downloadFdroid(final FdroidApp app, final FdroidApp.Version v) {
@@ -1146,6 +1256,18 @@ public class MainActivity extends Activity {
                         }
                     })));
             if (expandedRepo.equals(repo.fullName)) {
+                Long checkedAt = releasesFetchedAt.get(repo.fullName);
+                c.addView(buttonRow(btn("Refresh releases",
+                        new View.OnClickListener() {
+                            public void onClick(View v) { fetchReleases(repo, true); }
+                        })));
+                if (checkedAt != null)
+                    c.addView(tv("checked " + new java.text.SimpleDateFormat(
+                            "HH:mm:ss", java.util.Locale.US)
+                            .format(new java.util.Date(checkedAt.longValue()))
+                            + (releasesInFlight.contains(repo.fullName)
+                               ? " · refreshing…" : ""),
+                            11, false, 0xFF888888));
                 List<Github.Release> rels = releasesCache.get(repo.fullName);
                 if (rels == null) c.addView(tv("loading releases…", 12, false, 0xFFAAAAAA));
                 else if (rels.isEmpty()) c.addView(tv("no releases", 12, false, 0xFFAAAAAA));
@@ -1181,21 +1303,62 @@ public class MainActivity extends Activity {
             repos = new GithubClient().listRepos(settings.githubUser());
             log("github", "loaded " + repos.size() + " repos for " + settings.githubUser());
         }}, new Runnable() { public void run() {
+            // Load repos is the user's "show me current state" action:
+            // drop every cached release list and refetch the open one.
+            releasesCache.clear();
+            releasesFetchedAt.clear();
             status(repos.size() + " repos for " + settings.githubUser());
             refresh();
+            Github.Repo open = repoByFullName(expandedRepo);
+            if (open != null) fetchReleases(open, true);
         }});
+    }
+
+    private Github.Repo repoByFullName(String fullName) {
+        for (Github.Repo r : repos) if (r.fullName.equals(fullName)) return r;
+        return null;
     }
 
     private void toggleReleases(final Github.Repo repo) {
         if (expandedRepo.equals(repo.fullName)) { expandedRepo = ""; refresh(); return; }
         expandedRepo = repo.fullName;
         refresh();
-        if (releasesCache.containsKey(repo.fullName)) return;
+        fetchReleases(repo, false);
+    }
+
+    /** Refetch a repo's releases, keeping the cached list on screen
+     *  until the fresh one lands. Skips only when a fetch is already
+     *  running or finished <15 s ago (unless force). On error the
+     *  cached list stays and bg() reports the failure. */
+    private void fetchReleases(final Github.Repo repo, boolean force) {
+        if (releasesInFlight.contains(repo.fullName)) return;
+        Long at = releasesFetchedAt.get(repo.fullName);
+        if (!force && at != null
+                && System.currentTimeMillis() - at.longValue() < 15000) return;
+        releasesInFlight.add(repo.fullName);
+        if (releasesCache.containsKey(repo.fullName))
+            status("Refreshing releases for " + repo.fullName + "…");
         bg(new Task() { public void run() throws Exception {
-            String[] or = repo.fullName.split("/");
-            releasesCache.put(repo.fullName,
-                    new GithubClient().listReleases(or[0], or[1]));
-        }}, new Runnable() { public void run() { if (tab.equals("GitHub")) refresh(); }});
+            try {
+                String[] or = repo.fullName.split("/");
+                List<Github.Release> rels =
+                        new GithubClient().listReleases(or[0], or[1]);
+                releasesCache.put(repo.fullName, rels);
+                releasesFetchedAt.put(repo.fullName,
+                        Long.valueOf(System.currentTimeMillis()));
+                log("github", "releases " + repo.fullName + ": " + rels.size()
+                        + (rels.isEmpty() ? "" : ", newest " + rels.get(0).tag));
+            } finally {
+                releasesInFlight.remove(repo.fullName);
+            }
+        }}, new Runnable() { public void run() {
+            if (!tab.equals("GitHub")) return;
+            List<Github.Release> rels = releasesCache.get(repo.fullName);
+            if (expandedRepo.equals(repo.fullName) && rels != null
+                    && !rels.isEmpty())
+                status(repo.fullName + " · newest release " + rels.get(0).tag);
+            refresh();
+        }});
     }
 
     private void downloadGithubAsset(final Github.Repo repo, final Github.Release rel,
@@ -1227,7 +1390,6 @@ public class MainActivity extends Activity {
             main.post(new Runnable() { public void run() {
                 hideProgress();
                 status(doneMsg);
-                Toast.makeText(MainActivity.this, doneMsg, Toast.LENGTH_LONG).show();
             }});
         }}, null);
     }
@@ -1358,16 +1520,15 @@ public class MainActivity extends Activity {
                             + Names.humanDuration(BuildHistory.STALE_HEARTBEAT_MS)
                             + " with no step/log update.)";
                 }
-                AlertDialog.Builder b = new AlertDialog.Builder(this)
-                        .setTitle("Build already running")
-                        .setMessage(message)
-                        .setNegativeButton("Wait", null);
                 if (canMark) {
-                    b.setPositiveButton(startedHere
+                    sheet("Build already running",
+                            wrapText(message, 14, COL_MUTED),
+                            new String[]{"Wait", startedHere
                                     ? "Checked Termux — mark interrupted & start"
-                                    : "It's done — mark interrupted & start",
-                            new DialogInterface.OnClickListener() {
-                                public void onClick(DialogInterface d, int w) {
+                                    : "It's done — mark interrupted & start"},
+                            new View.OnClickListener[]{null,
+                                    new View.OnClickListener() {
+                                public void onClick(View v) {
                                     pendingJobs.remove(active.id);
                                     buildHistory.markInterruptedById(active.id);
                                     log("build", (startedHere
@@ -1377,9 +1538,12 @@ public class MainActivity extends Activity {
                                             + heartbeat + "); starting " + label);
                                     runTermuxJob(label, script, zipSha256, true);
                                 }
-                            });
+                            }});
+                } else {
+                    sheet("Build already running",
+                            wrapText(message, 14, COL_MUTED),
+                            new String[]{"Wait"}, null);
                 }
-                b.show();
                 return;
             }
         }
@@ -2480,12 +2644,10 @@ public class MainActivity extends Activity {
                     + "\nDry-run first for patches; backups .edroid-bak; "
                     + "recorded in history/log.", 13, false, 0xFFCCCCCC));
             layout.addView(targetInput);
-            new AlertDialog.Builder(this)
-                    .setTitle(isPatch ? "Upload patch" : "Upload replacement")
-                    .setView(layout)
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Add", new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface d, int w) {
+            sheet(isPatch ? "Upload patch" : "Upload replacement", layout,
+                    new String[]{"Cancel", "Add"},
+                    new View.OnClickListener[]{null, new View.OnClickListener() {
+                        public void onClick(View v) {
                             final String target = targetInput.getText().toString().trim();
                             bg(new Task() { public void run() throws Exception {
                                 InputStream in = getContentResolver().openInputStream(uri);
@@ -2506,7 +2668,7 @@ public class MainActivity extends Activity {
                                 refresh();
                             }});
                         }
-                    }).show();
+                    }});
         } else if (requestCode == REQ_FOLDER) {
             try {
                 getContentResolver().takePersistableUriPermission(uri,
@@ -2620,12 +2782,11 @@ public class MainActivity extends Activity {
                 if (logs.isEmpty()) { status("No build logs in output folder yet."); return; }
                 String[] items = new String[logs.size()];
                 for (int i = 0; i < items.length; i++) items[i] = logs.get(i)[1];
-                new AlertDialog.Builder(MainActivity.this).setTitle("Build logs")
-                        .setItems(items, new DialogInterface.OnClickListener() {
-                            public void onClick(DialogInterface d, int which) {
-                                viewTreeDoc(treeStr, logs.get(which));
-                            }
-                        }).setNegativeButton("Cancel", null).show();
+                listSheet("Build logs", items, new ItemPick() {
+                    public void onPick(int which) {
+                        viewTreeDoc(treeStr, logs.get(which));
+                    }
+                });
             }});
         }}, null);
     }

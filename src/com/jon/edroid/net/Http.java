@@ -28,6 +28,11 @@ public final class Http {
     public static String getString(String url) throws IOException {
         HttpURLConnection c = open(url);
         c.setRequestProperty("Accept", "application/json");
+        // GitHub API answers carry Cache-Control: max-age=60; without
+        // this a just-published release can stay invisible for a
+        // minute even after a refetch (v1.1.1).
+        c.setUseCaches(false);
+        c.setRequestProperty("Cache-Control", "no-cache");
         int code = c.getResponseCode();
         if (code < 200 || code >= 300) throw new HttpError(code, url);
         InputStream in = new BufferedInputStream(c.getInputStream());

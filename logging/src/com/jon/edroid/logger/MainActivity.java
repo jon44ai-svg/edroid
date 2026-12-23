@@ -38,7 +38,8 @@ public class MainActivity extends Activity {
 
     // composer fields (for autosave)
     private EditText fApp, fTitle, fWhat, fExpected, fSteps;
-    private Spinner fSeverity;
+    // v1.0.1: severity is an app-styled chip row, not a native Spinner.
+    private String selectedSeverity;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -244,7 +245,7 @@ public class MainActivity extends Activity {
         if (content == null) return;
         content.removeAllViews();
         fApp = fTitle = fWhat = fExpected = fSteps = null;
-        fSeverity = null;
+        selectedSeverity = null;
         status("Logging config v" + cfg.version + " (" + cfg.updatedAt
                 + ") · updates in seconds, no reinstall"
                 + (updateRelease != null
@@ -357,18 +358,26 @@ public class MainActivity extends Activity {
         content.addView(fApp);
         fTitle = input(cfg.prompt("title"), r.title, false);
         content.addView(fTitle);
-        LinearLayout sevRow = new LinearLayout(this);
-        sevRow.setOrientation(LinearLayout.HORIZONTAL);
-        sevRow.addView(tv("Severity: ", 13, false, 0xFFAAAAAA));
-        fSeverity = new Spinner(this);
+        content.addView(tv("Severity", 13, false, 0xFFAAAAAA));
         List<String> sevs = new ArrayList<String>(cfg.severities);
         if (!sevs.contains(r.severity)) sevs.add(0, r.severity);
-        ArrayAdapter<String> ad = new ArrayAdapter<String>(this,
-                android.R.layout.simple_spinner_dropdown_item, sevs);
-        fSeverity.setAdapter(ad);
-        fSeverity.setSelection(sevs.indexOf(r.severity));
-        sevRow.addView(fSeverity);
-        content.addView(sevRow);
+        selectedSeverity = r.severity;
+        HorizontalScrollView sevScroll = new HorizontalScrollView(this);
+        final LinearLayout sevChips = new LinearLayout(this);
+        sevChips.setOrientation(LinearLayout.HORIZONTAL);
+        for (final String sev : sevs) {
+            final Button chip = btn(sev, null);
+            chip.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    selectedSeverity = sev;
+                    styleSeverityChips(sevChips, sevs);
+                }
+            });
+            sevChips.addView(chip);
+        }
+        styleSeverityChips(sevChips, sevs);
+        sevScroll.addView(sevChips);
+        content.addView(sevScroll);
         fWhat = input(cfg.prompt("what"), r.what, true);
         content.addView(fWhat);
         fExpected = input(cfg.prompt("expected"), r.expected, true);
@@ -454,18 +463,64 @@ public class MainActivity extends Activity {
         current.what = fWhat.getText().toString().trim();
         current.expected = fExpected.getText().toString().trim();
         current.steps = fSteps.getText().toString().trim();
-        if (fSeverity != null && fSeverity.getSelectedItem() != null)
-            current.severity = String.valueOf(fSeverity.getSelectedItem());
+        if (selectedSeverity != null && !selectedSeverity.isEmpty())
+            current.severity = selectedSeverity;
         current.configVersion = cfg.version;
         store.save(current);
     }
 
+    /** Selected severity chip = bright purple, others dim (v1.0.1,
+     *  replaces the native Spinner dropdown). */
+    private void styleSeverityChips(LinearLayout chips, List<String> sevs) {
+        for (int i = 0; i < chips.getChildCount(); i++) {
+            Button chip = (Button) chips.getChildAt(i);
+            boolean selected = sevs.get(i).equals(selectedSeverity);
+            GradientDrawable g = new GradientDrawable();
+            g.setCornerRadius(dp(20));
+            g.setColor(selected ? 0xFF7B1FA2 : 0xFF262626);
+            if (selected) g.setStroke(dp(2), 0xFFCE93D8);
+            chip.setBackground(g);
+            chip.setTextColor(selected ? 0xFFFFFFFF : 0xFFAAAAAA);
+        }
+    }
+
+    /** App-styled sheet, no native AlertDialog (v1.0.1). */
     private void confirm(String title, String msg, final Runnable yes) {
-        new AlertDialog.Builder(this).setTitle(title).setMessage(msg)
-                .setPositiveButton("Yes", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) { yes.run(); }
-                })
-                .setNegativeButton("Cancel", null).show();
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(22));
+        bg.setColor(0xFF1E1E1E);
+        bg.setStroke(dp(1), 0xFF4A148C);
+        root.setBackground(bg);
+        root.setPadding(dp(18), dp(16), dp(18), dp(12));
+        root.addView(tv(title, 17, true, 0xFFFFFFFF));
+        TextView body = tv(msg, 14, false, 0xFFAAAAAA);
+        body.setPadding(0, dp(6), 0, dp(10));
+        root.addView(body);
+        final Dialog dialog = new Dialog(this);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button cancel = bigBtn("Cancel", 0xFF262626, new View.OnClickListener() {
+            public void onClick(View v) { dialog.dismiss(); }
+        });
+        Button ok = bigBtn("Yes", 0xFF7B1FA2, new View.OnClickListener() {
+            public void onClick(View v) { dialog.dismiss(); yes.run(); }
+        });
+        actions.addView(cancel, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        actions.addView(ok, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(actions);
+        dialog.setContentView(root);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(0x00000000));
+            dialog.getWindow().setLayout(
+                    (int) (getResources().getDisplayMetrics().widthPixels * 0.92),
+                    WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
     }
 
     // ---------- actions ----------
