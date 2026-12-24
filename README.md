@@ -111,6 +111,11 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.1.2** (2026-12-24) — proper adaptive launcher icon
+  (mipmap-anydpi-v26 + roundIcon; the plain vector drawable fell
+  back to the default Android robot on some launchers / in the
+  Play Protect dialog). Rebuilt after Play Protect hard-blocked
+  the v1.1.1 APK install from Downloads; same code otherwise.
 - **v1.1.1** (2026-12-24) — GitHub releases no longer stuck: the
   per-repo release list was cached write-once for the life of the
   process, so a release published while eDroid stayed open never

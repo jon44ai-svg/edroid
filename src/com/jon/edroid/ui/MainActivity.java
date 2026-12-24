@@ -27,10 +27,10 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.1.1";
+    static final String VERSION = "1.1.2";
     // Must match AndroidManifest versionCode (was 8 vs manifest 9 in
     // v1.0.8, so log exports understated the installed build).
-    static final int VERSION_CODE = 13;
+    static final int VERSION_CODE = 14;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 

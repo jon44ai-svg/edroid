@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.jon.edroid"
-    android:versionCode="13"
-    android:versionName="1.1.1">
+    android:versionCode="14"
+    android:versionName="1.1.2">
 
     <!-- R30: signature-only permission for eDroid Logger (same signing
          key) to pull fresh logs at bug-report send time. Defining a
@@ -27,7 +27,8 @@
 
     <application
         android:label="eDroid"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
