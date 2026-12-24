@@ -565,13 +565,15 @@ public class TestMain {
                 !manifest.contains("<uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\""));
         check("R31 no canRequestPackageInstalls in MainActivity",
                 !mainActivity.contains("canRequestPackageInstalls"));
-        String installScript = InstallScripts.openApk("com.jon.edroid_1.2.0_15.apk");
+        String installScript = InstallScripts.openApk("com.jon.edroid_1.2.1_16.apk");
         check("R31 install script uses termux-open view",
-                installScript.contains("termux-open --view -c application/vnd.android.package-archive"));
+                installScript.contains("termux-open --view --content-type application/vnd.android.package-archive"));
         check("R31 install script picks newest copy (MediaStore rename)",
                 installScript.contains("ls -t") && installScript.contains("\"$base\"*.apk"));
         check("R31 install script base is canonical name sans .apk",
-                installScript.contains("base='com.jon.edroid_1.2.0_15'"));
+                installScript.contains("base='com.jon.edroid_1.2.1_16'"));
+        check("R31 termux-open has no -c short option (Jon's phone: getopt invalid)",
+                !installScript.contains("termux-open --view -c"));
         check("R31 install script never pm install",
                 !installScript.contains("pm install"));
 

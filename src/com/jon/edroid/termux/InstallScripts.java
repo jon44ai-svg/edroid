@@ -46,6 +46,6 @@ public final class InstallScripts {
             + "fi\n"
             + "echo \"eDroid: opening $f via Termux; confirm in the system installer.\"\n"
             + "echo \"If Android asks, allow Termux to install unknown apps (one-time).\"\n"
-            + "termux-open --view -c application/vnd.android.package-archive \"$f\"\n";
+            + "termux-open --view --content-type application/vnd.android.package-archive \"$f\"\n";
     }
 }

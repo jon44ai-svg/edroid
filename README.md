@@ -122,6 +122,10 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.2.1** (2026-12-24) — fix `termux-open -c` (no such short
+  option; Jon's phone: `getopt: invalid option -- c`) to
+  `--content-type` in the R31 install delegation. v1.2.0's
+  in-app Install would have failed the same way.
 - **v1.2.0** (2026-12-24, R31) — Play Protect hostile-downloader
   root-cause fix: `REQUEST_INSTALL_PACKAGES` removed (exactly 2
   permissions now), no install intent in the app. Install copies
