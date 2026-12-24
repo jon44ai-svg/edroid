@@ -4,10 +4,15 @@ APK manager for Jon's realme 11 Pro+ (12 GB): F-Droid + GitHub releases +
 compile-in-Termux + zip copying + versioning + logs. Pure Java, zero
 dependencies, no Gradle (aapt2/javac/d8/zipalign/apksigner), programmatic UI.
 
-## Permissions — exactly 3
+## Permissions — exactly 2 (R31, v1.2.0)
 1. `android.permission.INTERNET` — F-Droid index/APKs, GitHub API/releases.
-2. `android.permission.REQUEST_INSTALL_PACKAGES` — install APKs from library.
-3. `com.termux.permission.RUN_COMMAND` — compile jobs in Termux.
+2. `com.termux.permission.RUN_COMMAND` — compile jobs in Termux, and
+   install delegation: eDroid copies the APK to
+   Downloads/ApkManager/apks/ and Termux opens it (termux-open), so
+   Termux is the install originator and the system installer
+   confirms. REQUEST_INSTALL_PACKAGES was removed after Play
+   Protect hard-blocked v1.1.1/v1.1.2 as a hostile downloader
+   (download+install in one unknown-signer app); scanning stays on.
 No storage permission: app-private storage, SAF pickers, MediaStore Downloads
 inserts (permission-free on API 29+), one optional persistable SAF folder
 grant for `Downloads/ApkManager`. No QUERY_ALL_PACKAGES (`<queries>` for
@@ -24,7 +29,7 @@ com.termux + MAIN/LAUNCHER). No notifications, no foreground service.
 - `termux/` — TermuxBridge (RUN_COMMAND intent + result receiver, proven in
   llm-test), BuildScripts (git/zip/custom jobs, phone memory caps, logs and
   APK collection into Downloads/ApkManager).
-- `provider/` — own ContentProvider for install URIs (no AndroidX FileProvider).
+- `provider/` — own ContentProvider for log-export share URIs (no AndroidX FileProvider).
 - `ui/` — MainActivity + tab screens: Library, F-Droid, GitHub, Build, Zips, Logs.
 
 ## Versioning

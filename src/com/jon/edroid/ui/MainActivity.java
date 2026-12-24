@@ -27,10 +27,10 @@ import java.util.concurrent.*;
  *  Programmatic UI, zero dependencies. All network/file work runs on a
  *  single background executor; errors land in the status line + log. */
 public class MainActivity extends Activity {
-    static final String VERSION = "1.1.2";
+    static final String VERSION = "1.2.0";
     // Must match AndroidManifest versionCode (was 8 vs manifest 9 in
     // v1.0.8, so log exports understated the installed build).
-    static final int VERSION_CODE = 14;
+    static final int VERSION_CODE = 15;
     static final String SELF_OWNER = "jon44ai-svg";
     static final String SELF_REPO = "edroid";
 
@@ -994,21 +994,37 @@ public class MainActivity extends Activity {
         doInstall(e);
     }
 
-    private void doInstall(ApkEntry e) {
-        if (!getPackageManager().canRequestPackageInstalls()) {
-            status("Allow eDroid to install apps, then tap Install again.");
-            log("install", "unknown-sources permission not yet granted");
-            Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + getPackageName()));
-            startActivity(i);
-            return;
-        }
-        Uri uri = ApkFileProvider.uriFor("apks", e.fileName);
-        Intent i = new Intent(Intent.ACTION_VIEW);
-        i.setDataAndType(uri, "application/vnd.android.package-archive");
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-        log("install", "installing " + e.fileName + " (" + e.pkg + " " + e.versionName + ")");
-        startActivity(i);
+    /** R31: eDroid holds no install permission (Play Protect
+     *  classified download+install as a hostile downloader and
+     *  hard-blocked v1.1.1/v1.1.2). Copy the APK to
+     *  Downloads/ApkManager/apks/ and let Termux open it, so Termux
+     *  is the install originator and the system installer confirms.
+     *  Fallback if Termux is unavailable: the copy still lands in
+     *  Downloads for a manual tap there. */
+    private void doInstall(final ApkEntry e) {
+        log("install", "install via Termux: " + e.fileName
+                + " (" + e.pkg + " " + e.versionName + ")");
+        status("Copying " + e.fileName + " to Downloads, then opening via Termux…");
+        bg(new Task() { public void run() throws Exception {
+            Downloads.copyIn(MainActivity.this, e.file, "apks",
+                    "application/vnd.android.package-archive");
+        }}, new Runnable() { public void run() {
+            if (!termux.isInstalled() || !termux.hasPermission()) {
+                String why = !termux.isInstalled() ? "Termux is not installed"
+                        : "RUN_COMMAND permission not granted (Build tab -> Grant)";
+                log("install", "Termux route unavailable: " + why
+                        + "; APK is in Downloads/ApkManager/apks/");
+                status(why + ". " + e.fileName
+                        + " is in Downloads/ApkManager/apks/ — tap it there to install.");
+                return;
+            }
+            String jobId = termux.newJobId("install");
+            pendingJobs.put(jobId, "install");
+            termux.run("install", InstallScripts.openApk(e.fileName), jobId);
+            status("Opening " + e.fileName + " via Termux — confirm in the"
+                    + " system installer. If Android asks, allow Termux to"
+                    + " install unknown apps (one-time).");
+        }});
     }
 
     private void copyToDownloads(final File f, final String subdir, final String mime) {

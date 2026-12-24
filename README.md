@@ -55,7 +55,7 @@ minSdk 29, targetSdk 34.
   (media + report + fresh eDroid logs pulled via the signature-only
   `com.jon.edroid.logs` provider) to the agent. eDroid's Logs tab has
   the entry buttons; capture permissions live only in Logger, so the
-  manager stays at exactly three. See `logging/README.md`.
+  manager stays at exactly two (R31). See `logging/README.md`.
 
 ## Log export schema (`edroid.log/1`)
 
@@ -79,13 +79,21 @@ logs themselves stay as plain text in `Downloads/ApkManager/logs/`
 (one file per job); the export carries each job's exit code and output
 tail as an event. Send the `.jsonl` file to Quill as-is.
 
-## Permissions — exactly three
+## Permissions — exactly two (R31)
 
 | Permission | Why |
 |---|---|
 | `android.permission.INTERNET` | F-Droid index/APKs, GitHub API/releases |
-| `android.permission.REQUEST_INSTALL_PACKAGES` | install APKs from the library |
-| `com.termux.permission.RUN_COMMAND` | run compile jobs in Termux |
+| `com.termux.permission.RUN_COMMAND` | run compile jobs in Termux; open APKs for install via Termux |
+
+No `REQUEST_INSTALL_PACKAGES` since v1.2.0: Play Protect classified
+download+install in one unknown-signer app as a hostile downloader
+and hard-blocked v1.1.1/v1.1.2 ("can install potentially harmful
+apps without your permission", no Install-anyway). Installs now
+copy the APK to `Downloads/ApkManager/apks/` and Termux opens it
+(`termux-open --view`), so Termux is the install originator and the
+system installer still confirms; Play Protect scanning stays on.
+One-time: allow Termux to install unknown apps when Android asks.
 
 No storage permission: app-private storage, SAF file pickers, MediaStore
 Downloads inserts (permission-free on API 29+), and one optional
@@ -104,6 +112,9 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 3. In Termux, `allow-external-apps=true` must be set in
    `~/.termux/termux.properties` (already set on Jon's phone), and run
    `termux-setup-storage` once so build outputs reach Downloads.
+   Allow Termux to install unknown apps (Settings -> Apps -> Termux
+   -> Install unknown apps) so eDroid's Install button can hand APKs
+   to the system installer through Termux (R31).
 4. Optional: Build tab → *Grant output folder* → pick
    `Downloads/ApkManager`, so built APKs and build logs import in one tap.
 5. F-Droid tab → *Sync index* (first sync downloads the ~79 MB index,
@@ -111,6 +122,14 @@ Verify any build with `aapt2 dump permissions edroid.apk`.
 
 ## Changelog
 
+- **v1.2.0** (2026-12-24, R31) — Play Protect hostile-downloader
+  root-cause fix: `REQUEST_INSTALL_PACKAGES` removed (exactly 2
+  permissions now), no install intent in the app. Install copies
+  the APK to `Downloads/ApkManager/apks/` and Termux opens it via
+  `termux-open --view`, so Termux is the install originator and the
+  system installer confirms; fallback is tapping the copy in
+  Downloads. Same signing key. v1.1.1/v1.1.2 were hard-blocked by
+  Play Protect with no Install-anyway; do not turn scanning off.
 - **v1.1.2** (2026-12-24) — proper adaptive launcher icon
   (mipmap-anydpi-v26 + roundIcon; the plain vector drawable fell
   back to the default Android robot on some launchers / in the

@@ -21,5 +21,6 @@ export JAVA_TOOL_OPTIONS="-Xmx512m"
   src/com/jon/edroid/store/PatchStore.java \
   src/com/jon/edroid/store/ZipStore.java \
   src/com/jon/edroid/termux/BuildScripts.java \
+  src/com/jon/edroid/termux/InstallScripts.java \
   tests/TestMain.java
 "$JAVA_HOME/bin/java" -cp "$OUT:$AJ" TestMain "${1:-/tmp/fd-index.json}"

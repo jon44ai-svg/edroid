@@ -8,6 +8,7 @@ import com.jon.edroid.store.BuildHistory;
 import com.jon.edroid.store.PatchStore;
 import com.jon.edroid.store.ZipStore;
 import com.jon.edroid.termux.BuildScripts;
+import com.jon.edroid.termux.InstallScripts;
 import java.io.*;
 import java.util.*;
 
@@ -556,7 +557,23 @@ public class TestMain {
         eq("R27 versionCode matches MainActivity VERSION_CODE",
                 mc.group(1), ac.group(1));
         int permCount = manifest.split("<uses-permission").length - 1;
-        eq("R27 exactly 3 permissions", 3, permCount);
+        eq("R31 exactly 2 permissions", 2, permCount);
+        // R31: Play Protect hostile-downloader block (v1.1.1/v1.1.2).
+        // eDroid must hold no install permission and contain no
+        // install intent; Termux opens the APK instead.
+        check("R31 no REQUEST_INSTALL_PACKAGES in manifest",
+                !manifest.contains("<uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\""));
+        check("R31 no canRequestPackageInstalls in MainActivity",
+                !mainActivity.contains("canRequestPackageInstalls"));
+        String installScript = InstallScripts.openApk("com.jon.edroid_1.2.0_15.apk");
+        check("R31 install script uses termux-open view",
+                installScript.contains("termux-open --view -c application/vnd.android.package-archive"));
+        check("R31 install script picks newest copy (MediaStore rename)",
+                installScript.contains("ls -t") && installScript.contains("\"$base\"*.apk"));
+        check("R31 install script base is canonical name sans .apk",
+                installScript.contains("base='com.jon.edroid_1.2.0_15'"));
+        check("R31 install script never pm install",
+                !installScript.contains("pm install"));
 
         // R27 addendum (v1.0.10): build-tree adoption. Simulate Jon's
         // exact layout: stale stable tree (script present, old
